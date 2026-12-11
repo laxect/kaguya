@@ -511,7 +511,32 @@ async fn headless_mpv_lua_ipc_roundtrip() {
     w.write_all(observe.as_bytes()).await.unwrap();
     w.flush().await.unwrap();
 
-    // Check initial ui_ready or trigger toggle-ready binding
+    // Wait until syncplay_ui.lua has finished loading and emitted ui_ready.
+    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut script_ready = false;
+    while tokio::time::Instant::now() < ready_deadline {
+        let Ok(Ok(Some(line))) =
+            tokio::time::timeout(Duration::from_secs(3), lines.next_line()).await
+        else {
+            break;
+        };
+        if let Ok(val) = serde_json::from_str::<Value>(&line) {
+            if val.get("event").and_then(Value::as_str) == Some("property-change")
+                && val.get("name").and_then(Value::as_str) == Some("user-data/syncplay/req")
+                && val
+                    .get("data")
+                    .and_then(|d| d.get("cmd"))
+                    .and_then(Value::as_str)
+                    == Some("ui_ready")
+            {
+                script_ready = true;
+                break;
+            }
+        }
+    }
+    assert!(script_ready, "syncplay_ui.lua did not emit ui_ready");
+
+    // Push full state including danmaku config and Japanese chat feed item
     let state_payload = serde_json::to_string(&json!({
         "connected": true,
         "reconnecting": false,
@@ -525,14 +550,19 @@ async fn headless_mpv_lua_ipc_roundtrip() {
         "is_ready": false,
         "slowdown_active": false,
         "show_hud_on_start": true,
+        "autohide_hud_on_play": true,
         "chat_fade_seconds": 10,
         "chat_max_visible": 8,
         "use_ime_bar_for_chat": false,
+        "danmaku_chat": true,
+        "danmaku_duration_secs": 8.0,
+        "danmaku_font_size": 28,
+        "danmaku_lanes": 10,
         "ime_available": false,
         "users": [{"username": "alice", "is_ready": false, "controller": false, "file_name": "ep01.mkv", "match_status": "match"}],
         "playlist": [{"name": "ep01.mkv", "available": true}],
         "playlist_index": 0,
-        "feed": [{"kind": "chat", "sender": "alice", "text": "同期再生テスト", "timestamp": "22:15", "age_secs": 0}],
+        "feed": [{"id": 1, "kind": "chat", "sender": "alice", "text": "同期再生テスト", "timestamp": "22:15", "age_secs": 0}],
         "profiles": ["public"]
     }))
     .unwrap();
@@ -544,15 +574,43 @@ async fn headless_mpv_lua_ipc_roundtrip() {
         + "\n";
     w.write_all(push_state.as_bytes()).await.unwrap();
 
-    let trigger_ready = serde_json::to_string(&json!({
-        "command": ["script-binding", "syncplay-toggle-ready"]
+    let announce_uosc = serde_json::to_string(&json!({
+        "command": ["script-message", "uosc-version", "5.13.0"]
     }))
     .unwrap()
         + "\n";
-    w.write_all(trigger_ready.as_bytes()).await.unwrap();
+    w.write_all(announce_uosc.as_bytes()).await.unwrap();
+
+    let uosc_menu_activate = serde_json::to_string(&json!({
+        "command": [
+            "script-message-to",
+            "syncplay_ui",
+            "uosc-menu-event",
+            "{\"type\":\"activate\",\"value\":{\"op\":\"toggle_ready\"}}"
+        ]
+    }))
+    .unwrap()
+        + "\n";
+    w.write_all(uosc_menu_activate.as_bytes()).await.unwrap();
+
+    let uosc_playlist_activate = serde_json::to_string(&json!({
+        "command": [
+            "script-message-to",
+            "syncplay_ui",
+            "uosc-playlist-event",
+            "{\"type\":\"activate\",\"value\":{\"op\":\"select\",\"index\":0}}"
+        ]
+    }))
+    .unwrap()
+        + "\n";
+    w.write_all(uosc_playlist_activate.as_bytes())
+        .await
+        .unwrap();
     w.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
 
     let mut saw_toggle_ready = false;
+    let mut saw_playlist_select = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < deadline {
         let Ok(Ok(Some(line))) =
@@ -563,26 +621,314 @@ async fn headless_mpv_lua_ipc_roundtrip() {
         if let Ok(val) = serde_json::from_str::<Value>(&line) {
             if val.get("event").and_then(Value::as_str) == Some("property-change")
                 && val.get("name").and_then(Value::as_str) == Some("user-data/syncplay/req")
-                && val
+            {
+                match val
                     .get("data")
                     .and_then(|d| d.get("cmd"))
                     .and_then(Value::as_str)
-                    == Some("toggle_ready")
-            {
-                saw_toggle_ready = true;
-                break;
+                {
+                    Some("toggle_ready") => saw_toggle_ready = true,
+                    Some("playlist_select") => saw_playlist_select = true,
+                    _ => {}
+                }
+                if saw_toggle_ready && saw_playlist_select {
+                    break;
+                }
             }
         }
     }
 
     assert!(
         saw_toggle_ready,
-        "did not observe toggle_ready over user-data/syncplay/req"
+        "did not observe toggle_ready from uosc-menu-event"
+    );
+    assert!(
+        saw_playlist_select,
+        "did not observe playlist_select from uosc-playlist-event"
     );
 
     let quit = serde_json::to_string(&json!({ "command": ["quit"] })).unwrap() + "\n";
     let _ = w.write_all(quit.as_bytes()).await;
     let _ = w.flush().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+async fn send_ipc_json(
+    w: &mut tokio::net::unix::OwnedWriteHalf,
+    payload: Value,
+) -> std::io::Result<()> {
+    let line = serde_json::to_string(&payload).unwrap() + "\n";
+    w.write_all(line.as_bytes()).await?;
+    w.flush().await
+}
+
+async fn wait_for_hud_visible(
+    lines: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+    expected: bool,
+    step: &str,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Ok(Some(line))) =
+            tokio::time::timeout(Duration::from_secs(3), lines.next_line()).await
+        else {
+            break;
+        };
+        if let Ok(val) = serde_json::from_str::<Value>(&line) {
+            if val.get("event").and_then(Value::as_str) == Some("property-change")
+                && val.get("name").and_then(Value::as_str) == Some("user-data/syncplay/hud-visible")
+                && val.get("data").and_then(Value::as_bool) == Some(expected)
+            {
+                return;
+            }
+        }
+    }
+    panic!("timed out waiting for user-data/syncplay/hud-visible == {expected} ({step})");
+}
+
+#[tokio::test]
+async fn headless_mpv_hud_autohides_while_playing() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("syncplay_mpv_autohide_{nonce}"));
+    let home = base.join("home");
+    let runtime = base.join("runtime");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&runtime).unwrap();
+    let sock_path = runtime.join("mpv.sock");
+
+    let lua_path: PathBuf = resolve_lua_script_path().unwrap();
+
+    let mut child = Command::new("mpv")
+        .arg("--no-config")
+        .arg("--vo=null")
+        .arg("--ao=null")
+        .arg("--idle=yes")
+        .arg("--keep-open=yes")
+        .arg(format!("--input-ipc-server={}", sock_path.display()))
+        .arg(format!("--script={}", lua_path.display()))
+        .env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .kill_on_drop(true)
+        .spawn()
+        .expect("mpv must be available in PATH for headless IPC test");
+
+    let mut stream = None;
+    for _ in 0..100 {
+        if let Ok(s) = UnixStream::connect(&sock_path).await {
+            stream = Some(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let stream = stream.expect("timed out waiting for headless mpv IPC socket");
+    let (r, mut w) = stream.into_split();
+    let mut lines = BufReader::new(r).lines();
+
+    send_ipc_json(
+        &mut w,
+        json!({ "command": ["observe_property", 1, "user-data/syncplay/req"] }),
+    )
+    .await
+    .unwrap();
+    send_ipc_json(
+        &mut w,
+        json!({ "command": ["observe_property", 2, "user-data/syncplay/hud-visible"] }),
+    )
+    .await
+    .unwrap();
+
+    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut script_ready = false;
+    while tokio::time::Instant::now() < ready_deadline {
+        let Ok(Ok(Some(line))) =
+            tokio::time::timeout(Duration::from_secs(3), lines.next_line()).await
+        else {
+            break;
+        };
+        if let Ok(val) = serde_json::from_str::<Value>(&line) {
+            if val.get("event").and_then(Value::as_str) == Some("property-change")
+                && val.get("name").and_then(Value::as_str) == Some("user-data/syncplay/req")
+                && val
+                    .get("data")
+                    .and_then(|d| d.get("cmd"))
+                    .and_then(Value::as_str)
+                    == Some("ui_ready")
+            {
+                script_ready = true;
+                break;
+            }
+        }
+    }
+    assert!(script_ready, "syncplay_ui.lua did not emit ui_ready");
+
+    let state_payload = serde_json::to_string(&json!({
+        "connected": true,
+        "reconnecting": false,
+        "tls_active": true,
+        "room": "anime-night",
+        "is_controlled_room": false,
+        "is_operator": false,
+        "username": "alice",
+        "profile": "public",
+        "privacy_mode": "SendRaw",
+        "is_ready": false,
+        "slowdown_active": false,
+        "show_hud_on_start": true,
+        "autohide_hud_on_play": true,
+        "chat_fade_seconds": 10,
+        "chat_max_visible": 8,
+        "use_ime_bar_for_chat": false,
+        "danmaku_chat": true,
+        "danmaku_duration_secs": 8.0,
+        "danmaku_font_size": 28,
+        "danmaku_lanes": 10,
+        "ime_available": false,
+        "users": [{"username": "alice", "is_ready": false, "controller": false, "file_name": "ep01.mkv", "match_status": "match"}],
+        "playlist": [],
+        "playlist_index": null,
+        "feed": [],
+        "profiles": ["public"]
+    }))
+    .unwrap();
+
+    send_ipc_json(
+        &mut w,
+        json!({ "command": ["script-message-to", "syncplay_ui", "state", state_payload] }),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 1. HUD is visible while idle.
+    send_ipc_json(
+        &mut w,
+        json!({
+            "command": ["get_property", "user-data/syncplay/hud-visible"],
+            "request_id": 100
+        }),
+    )
+    .await
+    .unwrap();
+    let mut initial_visible = None;
+    let init_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < init_deadline {
+        let Ok(Ok(Some(line))) =
+            tokio::time::timeout(Duration::from_secs(2), lines.next_line()).await
+        else {
+            break;
+        };
+        if let Ok(val) = serde_json::from_str::<Value>(&line) {
+            if val.get("request_id").and_then(Value::as_u64) == Some(100) {
+                initial_visible = val.get("data").and_then(Value::as_bool);
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        initial_visible,
+        Some(true),
+        "HUD should be visible while idle"
+    );
+
+    // 2. Loading synthetic video causes HUD to autohide while playing.
+    send_ipc_json(
+        &mut w,
+        json!({ "command": ["loadfile", "av://lavfi:color=c=black:s=64x64:d=10"] }),
+    )
+    .await
+    .unwrap();
+    wait_for_hud_visible(&mut lines, false, "while playing").await;
+
+    // 3. Pausing shows the HUD again.
+    send_ipc_json(
+        &mut w,
+        json!({ "command": ["set_property", "pause", true] }),
+    )
+    .await
+    .unwrap();
+    wait_for_hud_visible(&mut lines, true, "when paused").await;
+
+    // 4. Resuming playback autohides the HUD again.
+    send_ipc_json(
+        &mut w,
+        json!({ "command": ["set_property", "pause", false] }),
+    )
+    .await
+    .unwrap();
+    wait_for_hud_visible(&mut lines, false, "when resumed").await;
+
+    // 5. Pressing Alt+s (syncplay-cycle-hud) reveals the HUD while playing.
+    send_ipc_json(
+        &mut w,
+        json!({ "command": ["script-binding", "syncplay-cycle-hud"] }),
+    )
+    .await
+    .unwrap();
+    wait_for_hud_visible(&mut lines, true, "after Alt+s reveal").await;
+
+    // 6. Disabling autohide keeps HUD visible across pause/unpause.
+    send_ipc_json(
+        &mut w,
+        json!({
+            "command": [
+                "script-message-to",
+                "syncplay_ui",
+                "uosc-menu-event",
+                "{\"type\":\"activate\",\"value\":{\"op\":\"toggle_hud_autohide\"}}"
+            ]
+        }),
+    )
+    .await
+    .unwrap();
+    send_ipc_json(
+        &mut w,
+        json!({ "command": ["set_property", "pause", true] }),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    send_ipc_json(
+        &mut w,
+        json!({ "command": ["set_property", "pause", false] }),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    send_ipc_json(
+        &mut w,
+        json!({
+            "command": ["get_property", "user-data/syncplay/hud-visible"],
+            "request_id": 200
+        }),
+    )
+    .await
+    .unwrap();
+    let mut after_disable_visible = None;
+    let disable_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < disable_deadline {
+        let Ok(Ok(Some(line))) =
+            tokio::time::timeout(Duration::from_secs(2), lines.next_line()).await
+        else {
+            break;
+        };
+        if let Ok(val) = serde_json::from_str::<Value>(&line) {
+            if val.get("request_id").and_then(Value::as_u64) == Some(200) {
+                after_disable_visible = val.get("data").and_then(Value::as_bool);
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        after_disable_visible,
+        Some(true),
+        "HUD should remain visible when autohide is disabled"
+    );
+
+    let _ = send_ipc_json(&mut w, json!({ "command": ["quit"] })).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -45,6 +45,7 @@ pub struct RunOptions {
 
 #[derive(Debug, Clone, Serialize)]
 struct UiFeedEntry {
+    id: u64,
     kind: &'static str,
     sender: Option<String>,
     text: String,
@@ -83,9 +84,14 @@ struct UiStateSnapshot {
     is_ready: bool,
     slowdown_active: bool,
     show_hud_on_start: bool,
+    autohide_hud_on_play: bool,
     chat_fade_seconds: u64,
     chat_max_visible: usize,
     use_ime_bar_for_chat: bool,
+    danmaku_chat: bool,
+    danmaku_duration_secs: f64,
+    danmaku_font_size: u32,
+    danmaku_lanes: usize,
     ime_available: bool,
     users: Vec<UiUserEntry>,
     playlist: Vec<UiPlaylistEntry>,
@@ -102,6 +108,7 @@ struct AppState {
     filename_privacy: PrivacyMode,
     filesize_privacy: PrivacyMode,
     feed: VecDeque<UiFeedEntry>,
+    next_feed_id: u64,
     connected: bool,
     reconnecting: bool,
     ui_dirty: bool,
@@ -143,6 +150,7 @@ impl AppState {
             filename_privacy,
             filesize_privacy,
             feed: VecDeque::with_capacity(MAX_FEED_ENTRIES),
+            next_feed_id: 1,
             connected: false,
             reconnecting: false,
             ui_dirty: true,
@@ -181,7 +189,10 @@ impl AppState {
         if self.feed.len() >= MAX_FEED_ENTRIES {
             self.feed.pop_front();
         }
+        let id = self.next_feed_id;
+        self.next_feed_id += 1;
         self.feed.push_back(UiFeedEntry {
+            id,
             kind,
             sender,
             text,
@@ -248,9 +259,14 @@ impl AppState {
             is_ready: self.room.is_ready,
             slowdown_active: self.sync.is_slowed_down(),
             show_hud_on_start: self.opts.config.ui.show_hud_on_start,
+            autohide_hud_on_play: self.opts.config.ui.autohide_hud_on_play,
             chat_fade_seconds: self.opts.config.ui.chat_fade_seconds,
             chat_max_visible: self.opts.config.ui.chat_max_visible,
             use_ime_bar_for_chat: self.opts.config.ui.use_ime_bar_for_chat,
+            danmaku_chat: self.opts.config.ui.danmaku_chat,
+            danmaku_duration_secs: self.opts.config.ui.danmaku_duration_secs,
+            danmaku_font_size: self.opts.config.ui.danmaku_font_size,
+            danmaku_lanes: self.opts.config.ui.danmaku_lanes,
             ime_available: self.ime_available,
             users,
             playlist,

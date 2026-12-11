@@ -4,17 +4,53 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
+    crane.url = "github:ipetkov/crane";
   };
 
-  outputs = { self, nixpkgs, flake-utils }:
+  outputs = { self, nixpkgs, flake-utils, crane }:
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
-        nativeBuildInputs = with pkgs; [ pkg-config wrapGAppsHook4 makeWrapper ];
+        craneLib = crane.mkLib pkgs;
+
+        rustSrc = craneLib.cleanCargoSource ./.;
         buildInputs = with pkgs; [ gtk4 gtk4-layer-shell glib ];
+        rustToolchainDeps = with pkgs; [ pkg-config clang mold ];
+        fastLinkerFlags = "-C linker=${pkgs.clang}/bin/clang -C link-arg=-fuse-ld=mold";
+
+        commonArgs = {
+          pname = "syncplay-mpv";
+          version = "0.1.0";
+          src = rustSrc;
+          strictDeps = true;
+          nativeBuildInputs = rustToolchainDeps;
+          inherit buildInputs;
+          RUSTFLAGS = fastLinkerFlags;
+        };
+
+        cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+
+        syncplayBins = craneLib.buildPackage (commonArgs // {
+          inherit cargoArtifacts;
+          doCheck = false;
+        });
       in {
+        checks = {
+          clippy = craneLib.cargoClippy (commonArgs // {
+            inherit cargoArtifacts;
+            cargoClippyExtraArgs = "--workspace --all-targets -- -D warnings";
+          });
+
+          tests = craneLib.cargoTest (commonArgs // {
+            inherit cargoArtifacts;
+            nativeCheckInputs = [ pkgs.mpv ];
+            SYNCPLAY_MPV_LUA = "${./mpv}/syncplay_ui.lua";
+          });
+        };
+
         devShells.default = pkgs.mkShell {
-          inherit nativeBuildInputs buildInputs;
+          nativeBuildInputs = rustToolchainDeps;
+          inherit buildInputs;
           packages = with pkgs; [
             rustc
             cargo
@@ -24,20 +60,28 @@
             mpv
             lua-language-server
           ];
+          RUSTFLAGS = fastLinkerFlags;
           # Needed so gtk4-layer-shell preloads cleanly during `cargo run`
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath buildInputs;
         };
 
-        packages.default = pkgs.rustPlatform.buildRustPackage {
+        packages.default = pkgs.stdenv.mkDerivation {
           pname = "syncplay-mpv";
           version = "0.1.0";
-          src = ./.;
-          cargoLock.lockFile = ./Cargo.lock;
-          inherit nativeBuildInputs buildInputs;
-          nativeCheckInputs = [ pkgs.mpv ];
+          dontUnpack = true;
+          dontBuild = true;
 
-          postInstall = ''
-            install -Dm644 mpv/syncplay_ui.lua $out/share/syncplay-mpv/syncplay_ui.lua
+          nativeBuildInputs = with pkgs; [ wrapGAppsHook4 makeWrapper ];
+          inherit buildInputs;
+
+          installPhase = ''
+            runHook preInstall
+            mkdir -p $out/bin
+            cp -a ${syncplayBins}/bin/* $out/bin/
+            install -Dm644 ${./mpv/syncplay_ui.lua} $out/share/syncplay-mpv/syncplay_ui.lua
+            install -Dm644 ${./assets/syncplay-mpv.desktop} $out/share/applications/syncplay-mpv.desktop
+            install -Dm644 ${./assets/syncplay-mpv.svg} $out/share/icons/hicolor/scalable/apps/syncplay-mpv.svg
+            runHook postInstall
           '';
 
           preFixup = ''
@@ -45,7 +89,7 @@
               --set SYNCPLAY_MPV_LUA "$out/share/syncplay-mpv/syncplay_ui.lua"
               --set SYNCPLAY_IME_BAR "$out/bin/syncplay-ime-bar"
               --set SYNCPLAY_LAUNCHER "$out/bin/syncplay-launcher"
-              --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.mpv ]}"
+              --suffix PATH : "${pkgs.lib.makeBinPath [ pkgs.mpv ]}"
               --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath [ pkgs.gtk4-layer-shell ]}"
             )
           '';

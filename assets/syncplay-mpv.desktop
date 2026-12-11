@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Syncplay (mpv)
+GenericName=Synchronized Media Player
+Comment=Watch media in sync with friends directly inside mpv
+TryExec=syncplay-mpv
+Exec=syncplay-mpv -- %F
+Icon=syncplay-mpv
+Terminal=false
+Categories=AudioVideo;Video;Player;Network;
+Keywords=syncplay;mpv;video;sync;watch;party;danmaku;media;
+MimeType=video/mp4;video/x-matroska;video/webm;video/x-msvideo;video/quicktime;video/mpeg;video/ogg;video/mp2t;video/x-flv;video/x-ms-wmv;audio/mpeg;audio/flac;audio/ogg;audio/mp4;audio/x-opus+ogg;audio/x-matroska;audio/wav;application/ogg;
+Actions=DirectConnect;
+
+[Desktop Action DirectConnect]
+Name=Connect Directly (Skip Launcher)
+Exec=syncplay-mpv --no-launcher -- %F

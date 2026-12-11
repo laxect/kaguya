@@ -57,24 +57,51 @@ impl Default for DefaultSection {
 pub struct UiSection {
     pub show_hud_on_start: bool,
     #[serde(default = "default_true")]
+    pub autohide_hud_on_play: bool,
+    #[serde(default = "default_true")]
     pub show_launcher_on_start: bool,
     pub chat_fade_seconds: u64,
     pub chat_max_visible: usize,
     pub use_ime_bar_for_chat: bool,
+    #[serde(default = "default_true")]
+    pub danmaku_chat: bool,
+    #[serde(default = "default_danmaku_duration")]
+    pub danmaku_duration_secs: f64,
+    #[serde(default = "default_danmaku_font_size")]
+    pub danmaku_font_size: u32,
+    #[serde(default = "default_danmaku_lanes")]
+    pub danmaku_lanes: usize,
 }
 
 fn default_true() -> bool {
     true
 }
 
+fn default_danmaku_duration() -> f64 {
+    8.0
+}
+
+fn default_danmaku_font_size() -> u32 {
+    28
+}
+
+fn default_danmaku_lanes() -> usize {
+    10
+}
+
 impl Default for UiSection {
     fn default() -> Self {
         Self {
             show_hud_on_start: true,
+            autohide_hud_on_play: true,
             show_launcher_on_start: true,
             chat_fade_seconds: 10,
             chat_max_visible: 8,
             use_ime_bar_for_chat: true,
+            danmaku_chat: true,
+            danmaku_duration_secs: 8.0,
+            danmaku_font_size: 28,
+            danmaku_lanes: 10,
         }
     }
 }
@@ -230,6 +257,7 @@ mod tests {
         assert_eq!(parsed.default.profile, "public");
         assert_eq!(parsed.profiles["public"].host, "syncplay.pl");
         assert_eq!(parsed.profiles["public"].port, 8999);
+        assert!(parsed.ui.autohide_hud_on_play);
         assert!((parsed.sync.slowdown_rate - 0.95).abs() < 1e-6);
     }
 
@@ -268,5 +296,6 @@ room = "lobby"
         let parsed: AppConfig = toml::from_str(raw).unwrap();
         assert_eq!(parsed.default.filesize_privacy, PrivacyMode::SendHashed);
         assert_eq!(parsed.profiles["public"].username, "gyara");
+        assert!(parsed.ui.autohide_hud_on_play);
     }
 }

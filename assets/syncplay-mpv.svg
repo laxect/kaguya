@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1b2030"/>
+      <stop offset="100%" stop-color="#0f121b"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#bg)" stroke="#2d364d" stroke-width="2"/>
+  <!-- Top sync arc + arrowhead -->
+  <path d="M 32 54 A 34 34 0 0 1 92 40" fill="none" stroke="#7dd3fc" stroke-width="7" stroke-linecap="round"/>
+  <polygon points="96,47 97,30 82,39" fill="#7dd3fc"/>
+  <!-- Bottom sync arc + arrowhead -->
+  <path d="M 96 74 A 34 34 0 0 1 36 88" fill="none" stroke="#7dd3fc" stroke-width="7" stroke-linecap="round"/>
+  <polygon points="32,81 31,98 46,89" fill="#7dd3fc"/>
+  <!-- Center play triangle -->
+  <polygon points="54,46 84,64 54,82" fill="#ffffff"/>
+</svg>
