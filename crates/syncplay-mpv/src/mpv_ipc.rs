@@ -1,0 +1,519 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::UnixStream;
+use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
+use tracing::{debug, warn};
+
+#[derive(Debug, Error)]
+pub enum MpvError {
+    #[error("Failed to spawn or communicate with mpv: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Timed out waiting for mpv IPC socket at {0}")]
+    SocketTimeout(PathBuf),
+    #[error("Could not locate syncplay_ui.lua")]
+    LuaScriptNotFound,
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// Snapshot of local playback state tracked from `mpv` IPC events.
+#[derive(Debug, Clone, Default)]
+pub struct LocalPlayback {
+    pub paused: bool,
+    pub position: f64,
+    pub duration: f64,
+    pub path: Option<String>,
+    pub filename: Option<String>,
+    pub file_size: u64,
+    pub speed: f64,
+}
+
+#[derive(Debug, Clone)]
+pub enum MpvEvent {
+    UserPauseChanged(bool),
+    UserSeek(f64),
+    FileLoaded {
+        path: Option<String>,
+        filename: Option<String>,
+        duration: f64,
+        file_size: u64,
+        external_drop: bool,
+    },
+    MetadataUpdated,
+    EofReached,
+    UiRequest {
+        cmd: String,
+        args: Value,
+    },
+    Disconnected,
+}
+
+#[derive(Debug, Default)]
+struct EchoGuard {
+    expected_pause: Option<(bool, Instant)>,
+    seek_suppress_until: Option<Instant>,
+    expected_load_path: Option<(String, Instant)>,
+    last_req_seq: u64,
+}
+
+impl EchoGuard {
+    fn is_pause_suppressed(&mut self, paused: bool) -> bool {
+        if let Some((expected, until)) = self.expected_pause {
+            if Instant::now() <= until && expected == paused {
+                self.expected_pause = None;
+                return true;
+            }
+            if Instant::now() > until {
+                self.expected_pause = None;
+            }
+        }
+        false
+    }
+
+    fn is_seek_suppressed(&mut self) -> bool {
+        if let Some(until) = self.seek_suppress_until {
+            if Instant::now() <= until {
+                return true;
+            }
+            self.seek_suppress_until = None;
+        }
+        false
+    }
+
+    fn take_expected_load_match(&mut self, path: Option<&str>) -> bool {
+        let Some((expected, until)) = self.expected_load_path.take() else {
+            return false;
+        };
+        if Instant::now() > until {
+            return false;
+        }
+        if let Some(actual) = path {
+            actual == expected || Path::new(actual).file_name() == Path::new(&expected).file_name()
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct LuaReqPayload {
+    seq: u64,
+    cmd: String,
+    #[serde(default)]
+    args: Value,
+}
+
+/// Async JSON IPC client connected to a running `mpv` instance.
+pub struct MpvIpc {
+    writer: tokio::sync::Mutex<OwnedWriteHalf>,
+    child: Option<Child>,
+    owned_socket_path: Option<PathBuf>,
+    guard: Arc<Mutex<EchoGuard>>,
+    playback: Arc<Mutex<LocalPlayback>>,
+}
+
+impl MpvIpc {
+    /// Spawns `mpv` with the bundled `syncplay_ui.lua` script and connects over Unix IPC.
+    pub async fn spawn_and_connect(
+        media_args: &[String],
+        extra_mpv_args: &[String],
+    ) -> Result<(Self, mpsc::UnboundedReceiver<MpvEvent>), MpvError> {
+        let lua_path = resolve_lua_script_path()?;
+        let socket_path = build_runtime_socket_path();
+        let _ = std::fs::remove_file(&socket_path);
+
+        let mut cmd = Command::new("mpv");
+        cmd.arg(format!("--input-ipc-server={}", socket_path.display()))
+            .arg(format!("--script={}", lua_path.display()))
+            .arg("--idle=yes")
+            .arg("--keep-open=yes")
+            .arg("--force-window=yes");
+
+        for arg in extra_mpv_args {
+            cmd.arg(arg);
+        }
+        for file in media_args {
+            cmd.arg(file);
+        }
+
+        cmd.kill_on_drop(true);
+        let child = cmd.spawn()?;
+
+        let stream = wait_for_socket(&socket_path, Duration::from_secs(5)).await?;
+        let has_initial_media = !media_args.is_empty();
+        Self::from_stream(stream, Some(child), Some(socket_path), has_initial_media).await
+    }
+
+    /// Attaches to an existing `mpv` Unix IPC socket and loads `syncplay_ui.lua`.
+    pub async fn attach(
+        socket_path: &Path,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<MpvEvent>), MpvError> {
+        let lua_path = resolve_lua_script_path()?;
+        let stream = UnixStream::connect(socket_path).await?;
+        let (ipc, rx) = Self::from_stream(stream, None, None, true).await?;
+        ipc.send_command(json!(["load-script", lua_path.to_string_lossy()]))
+            .await?;
+        Ok((ipc, rx))
+    }
+
+    async fn from_stream(
+        stream: UnixStream,
+        child: Option<Child>,
+        owned_socket_path: Option<PathBuf>,
+        has_initial_media: bool,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<MpvEvent>), MpvError> {
+        let (reader, writer) = stream.into_split();
+        let guard = Arc::new(Mutex::new(EchoGuard::default()));
+        let playback = Arc::new(Mutex::new(LocalPlayback {
+            paused: true,
+            speed: 1.0,
+            ..Default::default()
+        }));
+        let initial_load_seen = Arc::new(Mutex::new(!has_initial_media));
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        spawn_reader_task(
+            reader,
+            Arc::clone(&guard),
+            Arc::clone(&playback),
+            Arc::clone(&initial_load_seen),
+            tx,
+        );
+
+        let ipc = Self {
+            writer: tokio::sync::Mutex::new(writer),
+            child,
+            owned_socket_path,
+            guard,
+            playback,
+        };
+
+        ipc.observe_properties().await?;
+        Ok((ipc, rx))
+    }
+
+    async fn observe_properties(&self) -> Result<(), MpvError> {
+        let props = [
+            (1, "pause"),
+            (2, "time-pos"),
+            (3, "duration"),
+            (4, "filename"),
+            (5, "path"),
+            (6, "file-size"),
+            (7, "eof-reached"),
+            (8, "speed"),
+            (9, "user-data/syncplay/req"),
+        ];
+        for (id, prop) in props {
+            self.send_command(json!(["observe_property", id, prop]))
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub fn snapshot(&self) -> LocalPlayback {
+        self.playback.lock().unwrap().clone()
+    }
+
+    pub async fn set_pause(&self, paused: bool) -> Result<(), MpvError> {
+        {
+            let mut g = self.guard.lock().unwrap();
+            g.expected_pause = Some((paused, Instant::now() + Duration::from_millis(800)));
+        }
+        self.playback.lock().unwrap().paused = paused;
+        self.send_command(json!(["set_property", "pause", paused]))
+            .await
+    }
+
+    pub async fn seek_absolute(&self, position: f64) -> Result<(), MpvError> {
+        let pos = position.max(0.0);
+        {
+            let mut g = self.guard.lock().unwrap();
+            g.seek_suppress_until = Some(Instant::now() + Duration::from_millis(850));
+        }
+        self.playback.lock().unwrap().position = pos;
+        self.send_command(json!(["seek", pos, "absolute", "exact"]))
+            .await
+    }
+
+    pub async fn set_speed(&self, speed: f64) -> Result<(), MpvError> {
+        self.playback.lock().unwrap().speed = speed;
+        self.send_command(json!(["set_property", "speed", speed]))
+            .await
+    }
+
+    pub async fn load_file(&self, path_or_url: &str) -> Result<(), MpvError> {
+        {
+            let mut g = self.guard.lock().unwrap();
+            g.expected_load_path = Some((
+                path_or_url.to_string(),
+                Instant::now() + Duration::from_secs(5),
+            ));
+            g.seek_suppress_until = Some(Instant::now() + Duration::from_millis(900));
+        }
+        self.send_command(json!(["loadfile", path_or_url, "replace"]))
+            .await
+    }
+
+    pub async fn send_ui_state(&self, state: &Value) -> Result<(), MpvError> {
+        let json_str = serde_json::to_string(state)?;
+        self.send_command(json!([
+            "script-message-to",
+            "syncplay_ui",
+            "state",
+            json_str
+        ]))
+        .await
+    }
+
+    pub async fn send_toast(&self, msg: &str) -> Result<(), MpvError> {
+        self.send_command(json!(["script-message-to", "syncplay_ui", "toast", msg]))
+            .await
+    }
+
+    pub async fn send_fallback_input(&self, mode: &str, prompt: &str) -> Result<(), MpvError> {
+        self.send_command(json!([
+            "script-message-to",
+            "syncplay_ui",
+            "fallback-input",
+            mode,
+            prompt
+        ]))
+        .await
+    }
+
+    pub async fn send_command(&self, command: Value) -> Result<(), MpvError> {
+        let mut line = serde_json::to_string(&json!({ "command": command }))?;
+        line.push('\n');
+        let mut writer = self.writer.lock().await;
+        writer.write_all(line.as_bytes()).await?;
+        writer.flush().await?;
+        Ok(())
+    }
+
+    pub async fn shutdown(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = self.send_command(json!(["quit"])).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            let _ = child.kill().await;
+        }
+        if let Some(sock) = self.owned_socket_path.take() {
+            let _ = std::fs::remove_file(sock);
+        }
+    }
+}
+
+impl Drop for MpvIpc {
+    fn drop(&mut self) {
+        if let Some(sock) = self.owned_socket_path.take() {
+            let _ = std::fs::remove_file(sock);
+        }
+    }
+}
+
+fn spawn_reader_task(
+    reader: OwnedReadHalf,
+    guard: Arc<Mutex<EchoGuard>>,
+    playback: Arc<Mutex<LocalPlayback>>,
+    initial_load_seen: Arc<Mutex<bool>>,
+    tx: mpsc::UnboundedSender<MpvEvent>,
+) {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let Some(event_name) = val.get("event").and_then(Value::as_str) else {
+                continue;
+            };
+
+            match event_name {
+                "property-change" => {
+                    let prop = val.get("name").and_then(Value::as_str).unwrap_or_default();
+                    let data = val.get("data").unwrap_or(&Value::Null);
+                    handle_property_change(prop, data, &guard, &playback, &tx);
+                }
+                "seek" => {
+                    let suppressed = guard.lock().unwrap().is_seek_suppressed();
+                    if !suppressed {
+                        let pos = playback.lock().unwrap().position;
+                        let _ = tx.send(MpvEvent::UserSeek(pos));
+                    }
+                }
+                "file-loaded" => {
+                    let pb = playback.lock().unwrap().clone();
+                    let expected = guard
+                        .lock()
+                        .unwrap()
+                        .take_expected_load_match(pb.path.as_deref());
+                    let is_initial = {
+                        let mut seen = initial_load_seen.lock().unwrap();
+                        if !*seen {
+                            *seen = true;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    let _ = tx.send(MpvEvent::FileLoaded {
+                        path: pb.path,
+                        filename: pb.filename,
+                        duration: pb.duration,
+                        file_size: pb.file_size,
+                        external_drop: !expected && !is_initial,
+                    });
+                }
+                "shutdown" => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let _ = tx.send(MpvEvent::Disconnected);
+    });
+}
+
+fn handle_property_change(
+    prop: &str,
+    data: &Value,
+    guard: &Arc<Mutex<EchoGuard>>,
+    playback: &Arc<Mutex<LocalPlayback>>,
+    tx: &mpsc::UnboundedSender<MpvEvent>,
+) {
+    match prop {
+        "pause" => {
+            if let Some(paused) = data.as_bool() {
+                playback.lock().unwrap().paused = paused;
+                let suppressed = guard.lock().unwrap().is_pause_suppressed(paused);
+                if !suppressed {
+                    let _ = tx.send(MpvEvent::UserPauseChanged(paused));
+                }
+            }
+        }
+        "time-pos" => {
+            if let Some(pos) = data.as_f64() {
+                playback.lock().unwrap().position = pos;
+            }
+        }
+        "duration" => {
+            if let Some(dur) = data.as_f64() {
+                playback.lock().unwrap().duration = dur;
+                let _ = tx.send(MpvEvent::MetadataUpdated);
+            }
+        }
+        "filename" => {
+            playback.lock().unwrap().filename = data.as_str().map(ToString::to_string);
+            let _ = tx.send(MpvEvent::MetadataUpdated);
+        }
+        "path" => {
+            playback.lock().unwrap().path = data.as_str().map(ToString::to_string);
+        }
+        "file-size" => {
+            if let Some(sz) = data.as_u64() {
+                playback.lock().unwrap().file_size = sz;
+                let _ = tx.send(MpvEvent::MetadataUpdated);
+            }
+        }
+        "eof-reached" => {
+            if data.as_bool() == Some(true) {
+                let _ = tx.send(MpvEvent::EofReached);
+            }
+        }
+        "speed" => {
+            if let Some(sp) = data.as_f64() {
+                playback.lock().unwrap().speed = sp;
+            }
+        }
+        "user-data/syncplay/req" => {
+            if let Ok(req) = serde_json::from_value::<LuaReqPayload>(data.clone()) {
+                let is_fresh = {
+                    let mut g = guard.lock().unwrap();
+                    if req.seq > g.last_req_seq {
+                        g.last_req_seq = req.seq;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if is_fresh {
+                    debug!(seq = req.seq, cmd = %req.cmd, "received Lua UI request");
+                    let _ = tx.send(MpvEvent::UiRequest {
+                        cmd: req.cmd,
+                        args: req.args,
+                    });
+                }
+            } else if !data.is_null() {
+                warn!(payload = %data, "unrecognized user-data/syncplay/req payload");
+            }
+        }
+        _ => {}
+    }
+}
+
+fn build_runtime_socket_path() -> PathBuf {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join(format!("syncplay-mpv-{}.sock", std::process::id()))
+}
+
+async fn wait_for_socket(path: &Path, timeout: Duration) -> Result<UnixStream, MpvError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match UnixStream::connect(path).await {
+            Ok(stream) => return Ok(stream),
+            Err(_) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(_) => return Err(MpvError::SocketTimeout(path.to_path_buf())),
+        }
+    }
+}
+
+/// Locates `syncplay_ui.lua` via env override, package share path, or repository layout.
+pub fn resolve_lua_script_path() -> Result<PathBuf, MpvError> {
+    if let Some(env_path) = std::env::var_os("SYNCPLAY_MPV_LUA") {
+        let p = PathBuf::from(env_path);
+        if p.exists() {
+            return Ok(p);
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(bin_dir) = exe.parent() {
+            let packaged = bin_dir.join("../share/syncplay-mpv/syncplay_ui.lua");
+            if packaged.exists() {
+                return Ok(packaged);
+            }
+        }
+    }
+
+    let repo_local = PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../mpv/syncplay_ui.lua"
+    ));
+    if repo_local.exists() {
+        return Ok(repo_local);
+    }
+
+    let cwd_local = PathBuf::from("mpv/syncplay_ui.lua");
+    if cwd_local.exists() {
+        return Ok(cwd_local);
+    }
+
+    Err(MpvError::LuaScriptNotFound)
+}
