@@ -4,6 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "syncplay-ime-bar"
+path = "src/main.rs"
+
+[[bin]]
+name = "syncplay-launcher"
+path = "src/launcher.rs"
+
 [dependencies]
 gtk4.workspace = true
 gtk4-layer-shell.workspace = true

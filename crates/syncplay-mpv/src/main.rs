@@ -1,8 +1,14 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use clap::Parser;
 use syncplay_mpv::app::{self, RunOptions};
 use syncplay_mpv::config::AppConfig;
+use syncplay_mpv::launcher_bridge::{
+    apply_launcher_selection, run_launcher_dialog, LauncherConnect, LauncherProfile,
+    LauncherRequest, LauncherResponse,
+};
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -52,6 +58,14 @@ struct Cli {
     #[arg(long, conflicts_with = "require_tls")]
     no_tls_required: bool,
 
+    /// Always show the startup server/room launcher dialog before launching mpv
+    #[arg(long)]
+    launcher: bool,
+
+    /// Skip the startup server/room launcher dialog and connect directly
+    #[arg(long, conflicts_with = "launcher")]
+    no_launcher: bool,
+
     /// Disable spawning the GTK4 Wayland IME input bar
     #[arg(long)]
     no_ime_bar: bool,
@@ -79,10 +93,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .config
         .clone()
         .unwrap_or_else(AppConfig::default_config_path);
-    let config = AppConfig::load_or_create(&cfg_path, true)?;
-    let (profile_name, profile) = config.active_profile(cli.profile.as_deref())?;
+    let mut config = AppConfig::load_or_create(&cfg_path, true)?;
+    let (mut profile_name, profile) = config.active_profile(cli.profile.as_deref())?;
 
-    let (host, port_from_host) = if let Some(h) = &cli.host {
+    let (mut host, port_from_host) = if let Some(h) = &cli.host {
         if let Some((h_part, p_part)) = h.rsplit_once(':') {
             if let Ok(parsed_port) = p_part.parse::<u16>() {
                 (h_part.to_string(), Some(parsed_port))
@@ -96,18 +110,111 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         (profile.host.clone(), None)
     };
 
-    let port = cli.port.or(port_from_host).unwrap_or(profile.port);
-    let room = cli.room.unwrap_or(profile.room);
-    let username = cli.username.unwrap_or(profile.username);
-    let server_password = cli.password.or(profile.server_password);
+    let mut port = cli.port.or(port_from_host).unwrap_or(profile.port);
+    let mut room = cli.room.unwrap_or(profile.room);
+    let mut username = cli.username.unwrap_or(profile.username);
+    let mut server_password = cli.password.or(profile.server_password);
 
-    let require_tls = if cli.require_tls {
+    let mut require_tls = if cli.require_tls {
         true
     } else if cli.no_tls_required {
         false
     } else {
         config.default.require_tls
     };
+
+    let has_gui =
+        std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
+    let should_show_launcher = cli.launcher
+        || (!cli.no_launcher
+            && config.ui.show_launcher_on_start
+            && cli.ipc_socket.is_none()
+            && has_gui);
+
+    if should_show_launcher {
+        let mut profiles: BTreeMap<String, LauncherProfile> = config
+            .profiles
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    LauncherProfile {
+                        host: v.host.clone(),
+                        port: v.port,
+                        username: v.username.clone(),
+                        room: v.room.clone(),
+                        server_password: v.server_password.clone(),
+                    },
+                )
+            })
+            .collect();
+
+        // Pre-populate the selected profile with any CLI overrides.
+        profiles.insert(
+            profile_name.clone(),
+            LauncherProfile {
+                host: host.clone(),
+                port,
+                username: username.clone(),
+                room: room.clone(),
+                server_password: server_password.clone(),
+            },
+        );
+
+        let req = LauncherRequest {
+            selected_profile: profile_name.clone(),
+            profiles,
+            require_tls,
+            show_launcher_on_start: config.ui.show_launcher_on_start,
+            media_files: cli.files.clone(),
+        };
+
+        match run_launcher_dialog(&req).await {
+            Ok(Some(LauncherResponse::Cancel)) => {
+                info!("launcher canceled by user; exiting");
+                return Ok(());
+            }
+            Ok(Some(LauncherResponse::Connect {
+                profile_name: next_profile,
+                host: next_host,
+                port: next_port,
+                username: next_username,
+                room: next_room,
+                server_password: next_password,
+                require_tls: next_tls,
+                save_config,
+                show_launcher_on_start,
+            })) => {
+                let selection = LauncherConnect {
+                    profile_name: next_profile.clone(),
+                    host: next_host.clone(),
+                    port: next_port,
+                    username: next_username.clone(),
+                    room: next_room.clone(),
+                    server_password: next_password.clone(),
+                    require_tls: next_tls,
+                    save_config,
+                    show_launcher_on_start,
+                };
+                if let Err(err) = apply_launcher_selection(&mut config, &cfg_path, &selection) {
+                    warn!(error = %err, "failed to save launcher configuration");
+                }
+                profile_name = next_profile;
+                host = next_host;
+                port = next_port;
+                username = next_username;
+                room = next_room;
+                server_password = next_password;
+                require_tls = next_tls;
+            }
+            Ok(None) => {
+                warn!("syncplay-launcher binary not found; connecting directly");
+            }
+            Err(err) => {
+                warn!(error = %err, "syncplay-launcher failed; connecting directly");
+            }
+        }
+    }
 
     let use_ime_bar = !cli.no_ime_bar && config.ui.use_ime_bar_for_chat;
 

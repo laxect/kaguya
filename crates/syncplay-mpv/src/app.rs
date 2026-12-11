@@ -391,9 +391,11 @@ async fn network_supervisor(
                 let tls_active = conn.tls_active;
                 let _ = in_tx.send(NetInbound::Connected { hello, tls_active });
                 let reason = run_connection_loop(conn, &mut cmd_rx, &in_tx).await;
+                warn!(reason = %reason, "Syncplay connection ended");
                 let _ = in_tx.send(NetInbound::Disconnected(reason));
             }
             Err(err) => {
+                warn!(error = %err, "Syncplay connect/handshake failed");
                 let _ = in_tx.send(NetInbound::Disconnected(err.to_string()));
             }
         }

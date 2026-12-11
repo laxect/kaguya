@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -62,6 +63,7 @@ enum StreamInner {
 pub struct SyncplayConnection {
     reader: BufReader<ReadHalf>,
     writer: WriteHalf,
+    buffered: VecDeque<ServerMessage>,
     pub tls_active: bool,
 }
 
@@ -129,6 +131,7 @@ impl SyncplayConnection {
                 Self {
                     reader: BufReader::new(ReadHalf::Plain(r)),
                     writer: WriteHalf::Plain(w),
+                    buffered: VecDeque::new(),
                     tls_active: false,
                 }
             }
@@ -137,6 +140,7 @@ impl SyncplayConnection {
                 Self {
                     reader: BufReader::new(ReadHalf::Tls(r)),
                     writer: WriteHalf::Tls(w),
+                    buffered: VecDeque::new(),
                     tls_active: true,
                 }
             }
@@ -152,8 +156,15 @@ impl SyncplayConnection {
         Ok(())
     }
 
-    /// Reads the next [`ServerMessage`], returning `Ok(None)` on clean EOF.
+    /// Reads the next [`ServerMessage`], draining any pre-`Hello` buffered messages first.
     pub async fn recv(&mut self) -> Result<Option<ServerMessage>, ProtoError> {
+        if let Some(msg) = self.buffered.pop_front() {
+            return Ok(Some(msg));
+        }
+        self.recv_wire().await
+    }
+
+    async fn recv_wire(&mut self) -> Result<Option<ServerMessage>, ProtoError> {
         let mut buf = String::new();
         loop {
             buf.clear();
@@ -304,13 +315,16 @@ async fn connect_and_handshake_inner(
     });
     conn.send(&hello).await?;
 
-    let server_hello = match conn.recv().await? {
-        Some(ServerMessage::Hello(h)) => h,
-        Some(ServerMessage::Error(e)) => return Err(ProtoError::ServerError(e.message)),
-        Some(other) => {
-            return Err(ProtoError::UnexpectedHandshake(format!("{other:?}")));
+    let server_hello = loop {
+        match conn.recv_wire().await? {
+            Some(ServerMessage::Hello(h)) => break h,
+            Some(ServerMessage::Error(e)) => return Err(ProtoError::ServerError(e.message)),
+            Some(other) => {
+                // Real Syncplay servers may emit Set/ready broadcasts before Hello.
+                conn.buffered.push_back(other);
+            }
+            None => return Err(ProtoError::Closed),
         }
-        None => return Err(ProtoError::Closed),
     };
 
     // 3. Immediately request room/user list

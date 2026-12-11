@@ -96,6 +96,13 @@ async fn mock_syncplay_starttls_full_lifecycle() {
         assert_eq!(hello.room.name, "anime-night");
         assert_eq!(hello.features.managed_rooms, Some(true));
 
+        // Simulate real Syncplay server broadcasting Set.ready before HelloServer
+        let pre_hello_ready =
+            r#"{"Set":{"ready":{"username":"alice","isReady":null,"manuallyInitiated":false}}}"#
+                .to_string()
+                + "\r\n";
+        w.write_all(pre_hello_ready.as_bytes()).await.unwrap();
+
         let server_hello = ServerMessage::Hello(HelloServer {
             username: "alice".to_string(),
             room: RoomRef {
@@ -289,11 +296,22 @@ async fn mock_syncplay_starttls_full_lifecycle() {
     let mut room = RoomState::new(hello.username.clone(), hello.room.name.clone(), true);
     let _ = room.apply_hello(&hello);
 
-    // Receive initial List
-    match conn.recv().await.unwrap().unwrap() {
-        ServerMessage::List(l) => room.apply_list(&l),
-        other => panic!("expected List, got {other:?}"),
+    // Receive buffered pre-Hello Set and initial List
+    let mut got_pre_hello_set = false;
+    loop {
+        match conn.recv().await.unwrap().unwrap() {
+            ServerMessage::Set(s) => {
+                let _ = room.apply_set(&s);
+                got_pre_hello_set = true;
+            }
+            ServerMessage::List(l) => {
+                room.apply_list(&l);
+                break;
+            }
+            other => panic!("expected buffered Set or List, got {other:?}"),
+        }
     }
+    assert!(got_pre_hello_set);
     assert_eq!(room.users.len(), 2);
 
     // Send file metadata, ready, chat, playlist, controlled room, auth, and state

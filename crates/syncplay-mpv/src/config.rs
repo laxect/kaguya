@@ -56,15 +56,22 @@ impl Default for DefaultSection {
 #[serde(default)]
 pub struct UiSection {
     pub show_hud_on_start: bool,
+    #[serde(default = "default_true")]
+    pub show_launcher_on_start: bool,
     pub chat_fade_seconds: u64,
     pub chat_max_visible: usize,
     pub use_ime_bar_for_chat: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for UiSection {
     fn default() -> Self {
         Self {
             show_hud_on_start: true,
+            show_launcher_on_start: true,
             chat_fade_seconds: 10,
             chat_max_visible: 8,
             use_ime_bar_for_chat: true,
@@ -157,6 +164,15 @@ impl AppConfig {
         let content = fs::read_to_string(path)?;
         let parsed: Self = toml::from_str(&content)?;
         Ok(parsed)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let raw = self.to_documented_toml()?;
+        fs::write(path, raw)?;
+        Ok(())
     }
 
     pub fn to_documented_toml(&self) -> Result<String, ConfigError> {
