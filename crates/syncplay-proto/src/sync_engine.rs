@@ -100,6 +100,7 @@ pub struct SyncEngine {
     pending_server_ack_seq: Option<u32>,
     is_slowed_down: bool,
     last_known_paused: bool,
+    initial_sync_pending: bool,
 }
 
 impl SyncEngine {
@@ -111,11 +112,25 @@ impl SyncEngine {
             pending_server_ack_seq: None,
             is_slowed_down: false,
             last_known_paused: true,
+            initial_sync_pending: true,
         }
+    }
+
+    /// Resets transient per-connection ignore tokens and arms initial-state snapping
+    /// when joining a server or switching rooms.
+    pub fn reset_on_connect(&mut self) {
+        self.client_ignore_seq = 0;
+        self.pending_server_ack_seq = None;
+        self.is_slowed_down = false;
+        self.initial_sync_pending = true;
     }
 
     pub fn is_slowed_down(&self) -> bool {
         self.is_slowed_down
+    }
+
+    pub fn has_pending_client_ignore(&self) -> bool {
+        self.client_ignore_seq > 0
     }
 
     /// Builds an immediate outbound `State` packet when the local user pauses, unpauses, or seeks.
@@ -174,6 +189,7 @@ impl SyncEngine {
             reply_ignore.server = Some(server_seq);
 
             if let Some(ps) = &state.playstate {
+                self.initial_sync_pending = false;
                 let target_paused = ps.paused.unwrap_or(local_paused);
                 if target_paused != local_paused {
                     actions.push(SyncAction::SetPaused(target_paused));
@@ -203,6 +219,7 @@ impl SyncEngine {
             // Normal synchronization path.
             self.pending_server_ack_seq = None;
             if let Some(ps) = &state.playstate {
+                let force_initial = std::mem::replace(&mut self.initial_sync_pending, false);
                 let target_paused = ps.paused.unwrap_or(local_paused);
                 if target_paused != local_paused {
                     actions.push(SyncAction::SetPaused(target_paused));
@@ -215,7 +232,9 @@ impl SyncEngine {
 
                 if let Some(server_pos) = ps.position {
                     let target_pos = self.target_position(server_pos, target_paused);
-                    if ps.do_seek.unwrap_or(false) {
+                    if ps.do_seek.unwrap_or(false)
+                        || (force_initial && (local_pos - target_pos).abs() > 0.5)
+                    {
                         actions.push(SyncAction::HardSeek(target_pos));
                         if self.is_slowed_down {
                             self.is_slowed_down = false;
@@ -401,6 +420,7 @@ mod tests {
         let mut engine = SyncEngine::new(SyncConfig::default());
 
         let local_pkt = engine.on_local_change(50.0, false, true, 10.0);
+        assert!(engine.has_pending_client_ignore());
         assert_eq!(
             local_pkt.ignoring_on_the_fly.as_ref().unwrap().client,
             Some(1)
@@ -410,6 +430,7 @@ mod tests {
         let (actions, reply) =
             engine.on_server_state(&state_pkt(10.0, true, false, None, None), 50.0, false, 10.2);
         assert!(actions.is_empty());
+        assert!(engine.has_pending_client_ignore());
         assert_eq!(reply.ignoring_on_the_fly.as_ref().unwrap().client, Some(1));
 
         // Matching client ack arrives -> clears suppression
@@ -420,20 +441,54 @@ mod tests {
             10.4,
         );
         assert!(actions.is_empty());
+        assert!(!engine.has_pending_client_ignore());
         assert!(reply.ignoring_on_the_fly.is_none());
 
         // Another local change, superseded by server forced override (server = 7)
         let _ = engine.on_local_change(80.0, false, true, 11.0);
+        assert!(engine.has_pending_client_ignore());
         let (actions, reply) = engine.on_server_state(
             &state_pkt(42.0, true, true, None, Some(7)),
             80.0,
             false,
             11.2,
         );
+        assert!(!engine.has_pending_client_ignore());
         assert_eq!(
             actions,
             vec![SyncAction::SetPaused(true), SyncAction::HardSeek(42.0)]
         );
         assert_eq!(reply.ignoring_on_the_fly.as_ref().unwrap().server, Some(7));
+    }
+
+    #[test]
+    fn reset_on_connect_clears_inflight_tokens_and_snaps_initial_position() {
+        let mut engine = SyncEngine::new(SyncConfig::default());
+
+        // Simulate stale pre-connect local change and slowdown.
+        let _ = engine.on_local_change(0.0, true, false, 1.0);
+        assert_eq!(engine.client_ignore_seq, 1);
+
+        engine.reset_on_connect();
+        assert_eq!(engine.client_ignore_seq, 0);
+        assert_eq!(engine.pending_server_ack_seq, None);
+        assert!(!engine.is_slowed_down());
+
+        // First server packet after connect (only 2.5s offset, below fastforward_threshold=5.0,
+        // no doSeek, no server ignore token) snaps immediately to server position.
+        let (actions, reply) = engine.on_server_state(
+            &state_pkt(600.0, false, false, None, None),
+            597.5,
+            true,
+            2.0,
+        );
+        assert_eq!(
+            actions,
+            vec![SyncAction::SetPaused(false), SyncAction::HardSeek(600.0)]
+        );
+        let ps = reply.playstate.expect("expected reply playstate");
+        assert_eq!(ps.position, Some(600.0));
+        assert_eq!(ps.paused, Some(false));
+        assert!(reply.ignoring_on_the_fly.is_none());
     }
 }

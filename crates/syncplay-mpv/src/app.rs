@@ -128,6 +128,27 @@ impl ReadyCountdown {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ServerPlaystateSnapshot {
+    position: f64,
+    paused: bool,
+    received_at: Instant,
+}
+
+impl ServerPlaystateSnapshot {
+    fn estimated_position(self, now: Instant) -> f64 {
+        if self.paused {
+            self.position.max(0.0)
+        } else {
+            (self.position
+                + now
+                    .saturating_duration_since(self.received_at)
+                    .as_secs_f64())
+            .max(0.0)
+        }
+    }
+}
+
 struct AppState {
     opts: RunOptions,
     room: RoomState,
@@ -142,6 +163,7 @@ struct AppState {
     ui_dirty: bool,
     last_loaded_playlist_item: Option<String>,
     pending_initial_playlist: Vec<String>,
+    last_server_playstate: Option<ServerPlaystateSnapshot>,
     ime_available: bool,
     config_revision: u64,
     config_dialog_open: bool,
@@ -188,6 +210,7 @@ impl AppState {
             ui_dirty: true,
             last_loaded_playlist_item: None,
             pending_initial_playlist: initial_playlist,
+            last_server_playstate: None,
             ime_available,
             config_revision: 0,
             config_dialog_open: false,
@@ -463,7 +486,22 @@ async fn network_supervisor(
         info!(host = %cfg.host, port = cfg.port, room = %cfg.room, "connecting to Syncplay server");
 
         match connect_and_handshake(&cfg).await {
-            Ok((conn, hello)) => {
+            Ok((mut conn, hello)) => {
+                // Drop stale outbound packets queued before connection established.
+                let mut reconnect_requested = false;
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    match cmd {
+                        NetCommand::Send(_) => {}
+                        NetCommand::Reconnect => {
+                            reconnect_requested = true;
+                        }
+                    }
+                }
+                if reconnect_requested {
+                    let _ = conn.shutdown().await;
+                    backoff_secs = 1;
+                    continue;
+                }
                 backoff_secs = 1;
                 let tls_active = conn.tls_active;
                 let _ = in_tx.send(NetInbound::Connected { hello, tls_active });
@@ -546,6 +584,8 @@ async fn handle_net_inbound(
             state.connected = true;
             state.reconnecting = false;
             state.last_all_users_ready = false;
+            state.last_server_playstate = None;
+            state.sync.reset_on_connect();
             cancel_ready_countdown(state, mpv, false).await;
             state.room.tls_active = tls_active;
             state.room.users.clear();
@@ -607,25 +647,6 @@ async fn handle_net_inbound(
                 })));
             }
 
-            // Queue initial CLI files into shared playlist once
-            if !state.pending_initial_playlist.is_empty() {
-                let files = std::mem::take(&mut state.pending_initial_playlist);
-                state.room.playlist = files.clone();
-                state.room.playlist_index = Some(0);
-                state.last_loaded_playlist_item = files.first().cloned();
-                let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
-                    playlist_change: Some(PlaylistChange { user: None, files }),
-                    ..Default::default()
-                })));
-                let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
-                    playlist_index: Some(PlaylistIndex {
-                        user: None,
-                        index: Some(0),
-                    }),
-                    ..Default::default()
-                })));
-            }
-
             state.ui_dirty = true;
         }
         NetInbound::Disconnected(reason) => {
@@ -635,23 +656,36 @@ async fn handle_net_inbound(
             state.connected = false;
             state.reconnecting = true;
             state.last_all_users_ready = false;
+            state.last_server_playstate = None;
             cancel_ready_countdown(state, mpv, false).await;
             state.ui_dirty = true;
         }
         NetInbound::Message(msg) => match msg {
             ServerMessage::State(pkt) => {
                 let pb = mpv.snapshot();
-                let was_slow = state.sync.is_slowed_down();
-                let (actions, reply) =
-                    state
-                        .sync
-                        .on_server_state(&pkt, pb.position, pb.paused, unix_now_secs());
                 let is_server_forced = pkt
                     .ignoring_on_the_fly
                     .as_ref()
                     .and_then(|i| i.server)
                     .filter(|&s| s > 0)
                     .is_some();
+                let had_pending_client_ignore = state.sync.has_pending_client_ignore();
+                if is_server_forced || !had_pending_client_ignore {
+                    if let Some(ps) = &pkt.playstate {
+                        if let Some(pos) = ps.position {
+                            state.last_server_playstate = Some(ServerPlaystateSnapshot {
+                                position: pos.max(0.0),
+                                paused: ps.paused.unwrap_or(pb.paused),
+                                received_at: Instant::now(),
+                            });
+                        }
+                    }
+                }
+                let was_slow = state.sync.is_slowed_down();
+                let (actions, reply) =
+                    state
+                        .sync
+                        .on_server_state(&pkt, pb.position, pb.paused, unix_now_secs());
                 let local_seek_in_progress = mpv.is_user_seeking() && !is_server_forced;
 
                 for action in actions {
@@ -710,6 +744,7 @@ async fn handle_net_inbound(
             }
             ServerMessage::List(list) => {
                 state.room.apply_list(&list);
+                publish_initial_playlist_if_room_empty(state, net_tx);
                 reconcile_ready_countdown(state, mpv, net_tx).await;
                 state.ui_dirty = true;
             }
@@ -756,6 +791,14 @@ async fn process_room_event(
                 if !pb.paused {
                     let _ = mpv.set_pause(true).await;
                     set_not_ready(state, net_tx);
+                    cancel_ready_countdown(state, mpv, false).await;
+                    if state.connected && can_control_room(state) {
+                        let pkt =
+                            state
+                                .sync
+                                .on_local_change(pb.position, true, false, unix_now_secs());
+                        let _ = net_tx.send(NetCommand::send(ClientMessage::State(pkt)));
+                    }
                     state.push_notice("Paused playback because a peer left");
                 }
             }
@@ -800,14 +843,21 @@ async fn load_playlist_index(idx: usize, state: &mut AppState, mpv: &MpvIpc) {
         return;
     }
 
+    let switching_from_loaded = pb.filename.is_some() || pb.path.is_some();
     match state.media_index.resolve_entry(&entry) {
         ResolvedMedia::LocalFile(path) => {
+            if switching_from_loaded {
+                state.last_server_playstate = None;
+            }
             let path_str = path.to_string_lossy().to_string();
             state.last_loaded_playlist_item = Some(entry.clone());
             let _ = mpv.load_file(&path_str).await;
             state.push_notice(format!("Loaded playlist track: {entry}"));
         }
         ResolvedMedia::TrustedUrl(url) => {
+            if switching_from_loaded {
+                state.last_server_playstate = None;
+            }
             state.last_loaded_playlist_item = Some(entry.clone());
             let _ = mpv.load_file(&url).await;
             state.push_notice(format!("Loaded trusted URL: {url}"));
@@ -844,19 +894,23 @@ async fn handle_mpv_event(
             } else {
                 cancel_ready_countdown(state, mpv, false).await;
             }
-            let pb = mpv.snapshot();
-            let pkt = state
-                .sync
-                .on_local_change(pb.position, paused, false, unix_now_secs());
-            let _ = net_tx.send(NetCommand::send(ClientMessage::State(pkt)));
+            if state.connected {
+                let pb = mpv.snapshot();
+                let pkt = state
+                    .sync
+                    .on_local_change(pb.position, paused, false, unix_now_secs());
+                let _ = net_tx.send(NetCommand::send(ClientMessage::State(pkt)));
+            }
             state.ui_dirty = true;
         }
         MpvEvent::UserSeek(pos) => {
-            let pb = mpv.snapshot();
-            let pkt = state
-                .sync
-                .on_local_change(pos, pb.paused, true, unix_now_secs());
-            let _ = net_tx.send(NetCommand::send(ClientMessage::State(pkt)));
+            if state.connected {
+                let pb = mpv.snapshot();
+                let pkt = state
+                    .sync
+                    .on_local_change(pos, pb.paused, true, unix_now_secs());
+                let _ = net_tx.send(NetCommand::send(ClientMessage::State(pkt)));
+            }
         }
         MpvEvent::FileLoaded {
             path,
@@ -879,88 +933,112 @@ async fn handle_mpv_event(
 
             if !raw_name.is_empty() {
                 cancel_ready_countdown(state, mpv, true).await;
-                let local = LocalMediaFile {
-                    name: raw_name.clone(),
-                    duration,
-                    size: file_size,
-                };
-                let info = encode_file_info(&local, state.filename_privacy, state.filesize_privacy);
-                let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
-                    file: Some(info),
-                    ..Default::default()
-                })));
+                if state.connected {
+                    let local = LocalMediaFile {
+                        name: raw_name.clone(),
+                        duration,
+                        size: file_size,
+                    };
+                    let info =
+                        encode_file_info(&local, state.filename_privacy, state.filesize_privacy);
+                    let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
+                        file: Some(info),
+                        ..Default::default()
+                    })));
 
-                if external_drop {
-                    reset_room_for_new_track(state, mpv, net_tx).await;
-                }
+                    let joining_peer_file = state.room.any_peer_matches_file(&local);
+                    let started_new_track = external_drop && !joining_peer_file;
 
-                if state.opts.config.default.auto_ready_on_load {
-                    if !state.room.is_ready {
-                        state.room.is_ready = true;
-                        if let Some(u) = state.room.users.get_mut(&state.room.username) {
-                            u.is_ready = Some(true);
+                    if started_new_track {
+                        reset_room_for_new_track(state, mpv, net_tx).await;
+                    }
+
+                    if state.opts.config.default.auto_ready_on_load {
+                        if !state.room.is_ready {
+                            state.room.is_ready = true;
+                            if let Some(u) = state.room.users.get_mut(&state.room.username) {
+                                u.is_ready = Some(true);
+                            }
+                            let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
+                                ready: Some(ReadyState {
+                                    username: None,
+                                    is_ready: Some(true),
+                                    manually_initiated: Some(false),
+                                    set_by: None,
+                                }),
+                                ..Default::default()
+                            })));
+                            reconcile_ready_countdown(state, mpv, net_tx).await;
                         }
+                    } else {
+                        reset_ready_if_manual_mode(state, net_tx);
+                    }
+
+                    if started_new_track
+                        && (!state.room.is_controlled_room() || state.room.is_operator)
+                    {
+                        if !state.room.playlist.iter().any(|x| x == &raw_name) {
+                            state.room.playlist.push(raw_name.clone());
+                        }
+                        let idx = state
+                            .room
+                            .playlist
+                            .iter()
+                            .position(|x| x == &raw_name)
+                            .unwrap_or(0);
+                        state.room.playlist_index = Some(idx);
+                        state.last_loaded_playlist_item = Some(raw_name);
                         let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
-                            ready: Some(ReadyState {
-                                username: None,
-                                is_ready: Some(true),
-                                manually_initiated: Some(false),
-                                set_by: None,
+                            playlist_change: Some(PlaylistChange {
+                                user: None,
+                                files: state.room.playlist.clone(),
                             }),
                             ..Default::default()
                         })));
-                        reconcile_ready_countdown(state, mpv, net_tx).await;
+                        let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
+                            playlist_index: Some(PlaylistIndex {
+                                user: None,
+                                index: Some(idx),
+                            }),
+                            ..Default::default()
+                        })));
+                    } else if !started_new_track {
+                        if let Some(snap) = state.last_server_playstate {
+                            let target_pos = snap.estimated_position(Instant::now());
+                            if target_pos > 0.5 {
+                                let _ = mpv.seek_absolute(target_pos).await;
+                            }
+                            let _ = mpv.set_pause(snap.paused).await;
+                        }
                     }
-                } else {
-                    reset_ready_if_manual_mode(state, net_tx);
-                }
-
-                if external_drop && (!state.room.is_controlled_room() || state.room.is_operator) {
-                    if !state.room.playlist.iter().any(|x| x == &raw_name) {
-                        state.room.playlist.push(raw_name.clone());
-                    }
-                    let idx = state
-                        .room
-                        .playlist
-                        .iter()
-                        .position(|x| x == &raw_name)
-                        .unwrap_or(0);
-                    state.room.playlist_index = Some(idx);
-                    state.last_loaded_playlist_item = Some(raw_name);
-                    let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
-                        playlist_change: Some(PlaylistChange {
-                            user: None,
-                            files: state.room.playlist.clone(),
-                        }),
-                        ..Default::default()
-                    })));
-                    let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
-                        playlist_index: Some(PlaylistIndex {
-                            user: None,
-                            index: Some(idx),
-                        }),
-                        ..Default::default()
-                    })));
                 }
             }
             state.ui_dirty = true;
         }
         MpvEvent::MetadataUpdated => {
-            let pb = mpv.snapshot();
-            if let Some(local) = local_media_from_playback(&pb) {
-                let info = encode_file_info(&local, state.filename_privacy, state.filesize_privacy);
-                let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
-                    file: Some(info),
-                    ..Default::default()
-                })));
+            if state.connected {
+                let pb = mpv.snapshot();
+                if let Some(local) = local_media_from_playback(&pb) {
+                    let info =
+                        encode_file_info(&local, state.filename_privacy, state.filesize_privacy);
+                    let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
+                        file: Some(info),
+                        ..Default::default()
+                    })));
+                }
             }
             state.ui_dirty = true;
         }
         MpvEvent::EofReached => {
             if let Some(idx) = state.room.playlist_index {
                 let next_idx = idx + 1;
-                if next_idx < state.room.playlist.len()
-                    && (!state.room.is_controlled_room() || state.room.is_operator)
+                let expected_name = state.room.playlist.get(idx).map(|e| sanitize_media_name(e));
+                let loaded_matches_active =
+                    local_media_from_playback(&mpv.snapshot()).map(|m| m.name) == expected_name;
+                if state.connected
+                    && can_control_room(state)
+                    && loaded_matches_active
+                    && next_idx < state.room.playlist.len()
                 {
                     reset_room_for_new_track(state, mpv, net_tx).await;
                     let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
@@ -1017,15 +1095,17 @@ async fn handle_ui_command(
             if let Some(u) = state.room.users.get_mut(&state.room.username) {
                 u.is_ready = Some(next);
             }
-            let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
-                ready: Some(ReadyState {
-                    username: None,
-                    is_ready: Some(next),
-                    manually_initiated: Some(true),
-                    set_by: None,
-                }),
-                ..Default::default()
-            })));
+            if state.connected {
+                let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
+                    ready: Some(ReadyState {
+                        username: None,
+                        is_ready: Some(next),
+                        manually_initiated: Some(true),
+                        set_by: None,
+                    }),
+                    ..Default::default()
+                })));
+            }
             if !next {
                 cancel_ready_countdown(state, mpv, true).await;
             }
@@ -1094,6 +1174,12 @@ async fn handle_ui_command(
                             RoomState::new(state.opts.username.clone(), profile.room, false);
                         state.connected = false;
                         state.reconnecting = true;
+                        state.last_all_users_ready = false;
+                        state.last_server_playstate = None;
+                        state.last_loaded_playlist_item = None;
+                        state.pending_initial_playlist.clear();
+                        state.sync.reset_on_connect();
+                        cancel_ready_countdown(state, mpv, false).await;
                         let _ = conn_cfg_tx.send(state.connect_config());
                         let _ = net_tx.send(NetCommand::Reconnect);
                         state.push_notice(format!(
@@ -1114,13 +1200,16 @@ async fn handle_ui_command(
                 "Privacy mode set to {}",
                 state.filename_privacy.as_str()
             ));
-            let pb = mpv.snapshot();
-            if let Some(local) = local_media_from_playback(&pb) {
-                let info = encode_file_info(&local, state.filename_privacy, state.filesize_privacy);
-                let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
-                    file: Some(info),
-                    ..Default::default()
-                })));
+            if state.connected {
+                let pb = mpv.snapshot();
+                if let Some(local) = local_media_from_playback(&pb) {
+                    let info =
+                        encode_file_info(&local, state.filename_privacy, state.filesize_privacy);
+                    let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
+                        file: Some(info),
+                        ..Default::default()
+                    })));
+                }
             }
             state.ui_dirty = true;
         }
@@ -1173,10 +1262,24 @@ async fn handle_ui_command(
             if let Some(idx) = args.get("index").and_then(Value::as_u64) {
                 let idx = idx as usize;
                 if let Some(target_entry) = state.room.playlist.get(idx).cloned() {
-                    let current_loaded = local_media_from_playback(&mpv.snapshot()).map(|m| m.name);
-                    let same_as_active = state.room.playlist_index == Some(idx)
-                        && current_loaded.as_deref() == Some(target_entry.as_str());
-                    if !same_as_active {
+                    if state.room.playlist_index == Some(idx) {
+                        load_playlist_index(idx, state, mpv).await;
+                        state.ui_dirty = true;
+                        return;
+                    }
+                    if state.connected && !can_control_room(state) {
+                        let _ = mpv
+                            .send_toast("Only room operators can change the playlist")
+                            .await;
+                        return;
+                    }
+                    if !state.connected {
+                        state.room.playlist_index = Some(idx);
+                        load_playlist_index(idx, state, mpv).await;
+                        state.ui_dirty = true;
+                        return;
+                    }
+                    if !state.room.any_peer_has_matching_name(&target_entry) {
                         reset_room_for_new_track(state, mpv, net_tx).await;
                     }
                     let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
@@ -1193,16 +1296,44 @@ async fn handle_ui_command(
             if let Some(idx) = args.get("index").and_then(Value::as_u64) {
                 let idx = idx as usize;
                 if idx < state.room.playlist.len() {
+                    if state.connected && !can_control_room(state) {
+                        let _ = mpv
+                            .send_toast("Only room operators can edit the shared playlist")
+                            .await;
+                        return;
+                    }
                     let mut updated = state.room.playlist.clone();
                     updated.remove(idx);
+                    let old_idx = state.room.playlist_index;
+                    let (new_idx, active_removed) =
+                        playlist_index_after_remove(old_idx, idx, updated.len());
+                    if active_removed && new_idx.is_some() {
+                        reset_room_for_new_track(state, mpv, net_tx).await;
+                    }
                     state.room.playlist = updated.clone();
-                    let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
-                        playlist_change: Some(PlaylistChange {
-                            user: None,
-                            files: updated,
-                        }),
-                        ..Default::default()
-                    })));
+                    state.room.playlist_index = new_idx;
+                    if state.connected {
+                        let index_update = if new_idx != old_idx {
+                            new_idx.map(|i| PlaylistIndex {
+                                user: None,
+                                index: Some(i),
+                            })
+                        } else {
+                            None
+                        };
+                        let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
+                            playlist_change: Some(PlaylistChange {
+                                user: None,
+                                files: updated,
+                            }),
+                            playlist_index: index_update,
+                            ..Default::default()
+                        })));
+                    } else if active_removed {
+                        if let Some(i) = new_idx {
+                            load_playlist_index(i, state, mpv).await;
+                        }
+                    }
                     state.ui_dirty = true;
                 }
             }
@@ -1216,17 +1347,37 @@ async fn handle_ui_command(
                 let to = to as usize;
                 if from < state.room.playlist.len() && to < state.room.playlist.len() && from != to
                 {
+                    if state.connected && !can_control_room(state) {
+                        let _ = mpv
+                            .send_toast("Only room operators can edit the shared playlist")
+                            .await;
+                        return;
+                    }
                     let mut updated = state.room.playlist.clone();
                     let item = updated.remove(from);
                     updated.insert(to, item);
+                    let old_idx = state.room.playlist_index;
+                    let new_idx = playlist_index_after_move(old_idx, from, to);
                     state.room.playlist = updated.clone();
-                    let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
-                        playlist_change: Some(PlaylistChange {
-                            user: None,
-                            files: updated,
-                        }),
-                        ..Default::default()
-                    })));
+                    state.room.playlist_index = new_idx;
+                    if state.connected {
+                        let index_update = if new_idx != old_idx {
+                            new_idx.map(|i| PlaylistIndex {
+                                user: None,
+                                index: Some(i),
+                            })
+                        } else {
+                            None
+                        };
+                        let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
+                            playlist_change: Some(PlaylistChange {
+                                user: None,
+                                files: updated,
+                            }),
+                            playlist_index: index_update,
+                            ..Default::default()
+                        })));
+                    }
                     state.ui_dirty = true;
                 }
             }
@@ -1311,13 +1462,38 @@ async fn add_files_to_playlist(
 
     let added_count = added_names.len();
     let current_loaded = local_media_from_playback(&mpv.snapshot()).map(|m| m.name);
+
+    if current_loaded.is_none() {
+        if let Some(active_idx) = state.room.playlist_index {
+            if state.room.playlist.get(active_idx).is_some_and(|entry| {
+                sanitize_media_name(entry) == sanitize_media_name(&added_names[0])
+            }) {
+                load_playlist_index(active_idx, state, mpv).await;
+                state.push_notice(format!("Matched active playlist item: {}", added_names[0]));
+                let _ = mpv.send_toast(&format!("Loaded {}", added_names[0])).await;
+                state.ui_dirty = true;
+                return;
+            }
+        }
+    }
+
+    if state.connected && !can_control_room(state) {
+        let _ = mpv
+            .send_toast("Only room operators can edit the shared playlist")
+            .await;
+        return;
+    }
+
     let (new_index, switching_to_new_track) = plan_playlist_append(
         &mut state.room.playlist,
         current_loaded.as_deref(),
         &added_names,
     );
 
-    if switching_to_new_track {
+    let joining_peer_file = added_names
+        .first()
+        .is_some_and(|n| state.room.any_peer_has_matching_name(n));
+    if switching_to_new_track && !joining_peer_file {
         reset_room_for_new_track(state, mpv, net_tx).await;
     }
 
@@ -1328,21 +1504,27 @@ async fn add_files_to_playlist(
         }
     }
 
-    let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
-        playlist_change: Some(PlaylistChange {
-            user: None,
-            files: state.room.playlist.clone(),
-        }),
-        ..Default::default()
-    })));
-    if let Some(idx) = new_index {
+    if state.connected {
         let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
-            playlist_index: Some(PlaylistIndex {
+            playlist_change: Some(PlaylistChange {
                 user: None,
-                index: Some(idx),
+                files: state.room.playlist.clone(),
             }),
             ..Default::default()
         })));
+        if let Some(idx) = new_index {
+            let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
+                playlist_index: Some(PlaylistIndex {
+                    user: None,
+                    index: Some(idx),
+                }),
+                ..Default::default()
+            })));
+        }
+    } else if switching_to_new_track {
+        if let Some(idx) = new_index {
+            load_playlist_index(idx, state, mpv).await;
+        }
     }
     state.push_notice(format!("Added {added_count} file(s) to shared playlist"));
     let _ = mpv
@@ -1381,13 +1563,15 @@ async fn apply_live_config(
     {
         state.filename_privacy = new_cfg.default.filename_privacy;
         state.filesize_privacy = new_cfg.default.filesize_privacy;
-        let pb = mpv.snapshot();
-        if let Some(local) = local_media_from_playback(&pb) {
-            let info = encode_file_info(&local, state.filename_privacy, state.filesize_privacy);
-            let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
-                file: Some(info),
-                ..Default::default()
-            })));
+        if state.connected {
+            let pb = mpv.snapshot();
+            if let Some(local) = local_media_from_playback(&pb) {
+                let info = encode_file_info(&local, state.filename_privacy, state.filesize_privacy);
+                let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
+                    file: Some(info),
+                    ..Default::default()
+                })));
+            }
         }
     }
 
@@ -1429,6 +1613,12 @@ async fn apply_live_config(
             state.room = RoomState::new(state.opts.username.clone(), next_room, false);
             state.connected = false;
             state.reconnecting = true;
+            state.last_all_users_ready = false;
+            state.last_server_playstate = None;
+            state.last_loaded_playlist_item = None;
+            state.pending_initial_playlist.clear();
+            state.sync.reset_on_connect();
+            cancel_ready_countdown(state, mpv, false).await;
             let _ = conn_cfg_tx.send(state.connect_config());
             let _ = net_tx.send(NetCommand::Reconnect);
         }
@@ -1477,6 +1667,11 @@ fn switch_room(room: &str, state: &mut AppState, net_tx: &mpsc::UnboundedSender<
     state.room.room_name = room.to_string();
     state.room.is_operator = false;
     state.room.users.clear();
+    state.room.playlist.clear();
+    state.room.playlist_index = None;
+    state.last_loaded_playlist_item = None;
+    state.last_server_playstate = None;
+    state.sync.reset_on_connect();
     state.push_notice(format!("Switching to room #{room}"));
     state.ui_dirty = true;
 }
@@ -1579,13 +1774,81 @@ fn format_time(secs: f64) -> String {
     }
 }
 
+fn can_control_room(state: &AppState) -> bool {
+    !state.room.is_controlled_room() || state.room.is_operator
+}
+
+fn playlist_index_after_move(current: Option<usize>, from: usize, to: usize) -> Option<usize> {
+    let idx = current?;
+    if idx == from {
+        Some(to)
+    } else if from < idx && idx <= to {
+        Some(idx - 1)
+    } else if to <= idx && idx < from {
+        Some(idx + 1)
+    } else {
+        Some(idx)
+    }
+}
+
+fn playlist_index_after_remove(
+    current: Option<usize>,
+    removed: usize,
+    new_len: usize,
+) -> (Option<usize>, bool) {
+    if new_len == 0 {
+        return (None, current == Some(removed));
+    }
+    let Some(idx) = current else {
+        return (None, false);
+    };
+    if removed < idx {
+        (Some(idx - 1), false)
+    } else if removed == idx {
+        (Some(idx.min(new_len - 1)), true)
+    } else {
+        (Some(idx), false)
+    }
+}
+
+fn publish_initial_playlist_if_room_empty(
+    state: &mut AppState,
+    net_tx: &mpsc::UnboundedSender<NetCommand>,
+) {
+    if state.pending_initial_playlist.is_empty() {
+        return;
+    }
+    let files = std::mem::take(&mut state.pending_initial_playlist);
+    if state.room.playlist.is_empty()
+        && !state.room.any_peer_has_file()
+        && (!state.room.is_controlled_room() || state.room.is_operator)
+    {
+        state.room.playlist = files.clone();
+        state.room.playlist_index = Some(0);
+        state.last_loaded_playlist_item = files.first().cloned();
+        let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
+            playlist_change: Some(PlaylistChange { user: None, files }),
+            ..Default::default()
+        })));
+        let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
+            playlist_index: Some(PlaylistIndex {
+                user: None,
+                index: Some(0),
+            }),
+            ..Default::default()
+        })));
+    }
+}
+
 fn prepare_room_state_for_new_track(
     state: &mut AppState,
     net_tx: &mpsc::UnboundedSender<NetCommand>,
 ) {
     reset_ready_if_manual_mode(state, net_tx);
-    let pkt = state.sync.on_local_change(0.0, true, true, unix_now_secs());
-    let _ = net_tx.send(NetCommand::send(ClientMessage::State(pkt)));
+    if state.connected {
+        let pkt = state.sync.on_local_change(0.0, true, true, unix_now_secs());
+        let _ = net_tx.send(NetCommand::send(ClientMessage::State(pkt)));
+    }
 }
 
 async fn reset_room_for_new_track(
@@ -1593,6 +1856,11 @@ async fn reset_room_for_new_track(
     mpv: &MpvIpc,
     net_tx: &mpsc::UnboundedSender<NetCommand>,
 ) {
+    state.last_server_playstate = Some(ServerPlaystateSnapshot {
+        position: 0.0,
+        paused: true,
+        received_at: Instant::now(),
+    });
     let _ = mpv.set_pause(true).await;
     if mpv.snapshot().position > 0.2 {
         let _ = mpv.seek_absolute(0.0).await;
@@ -1843,6 +2111,7 @@ mod tests {
     fn prepare_room_state_for_new_track_seeks_to_zero_and_resets_ready() {
         let (mut state, _watch_rx) = test_app_state();
         let (net_tx, mut net_rx) = mpsc::unbounded_channel();
+        state.connected = true;
         state.room.is_ready = true;
 
         prepare_room_state_for_new_track(&mut state, &net_tx);
@@ -1872,5 +2141,114 @@ mod tests {
         }
         assert!(saw_ready_false);
         assert!(saw_zero_seek);
+    }
+
+    #[test]
+    fn prepare_room_state_for_new_track_skips_state_when_disconnected() {
+        let (mut state, _watch_rx) = test_app_state();
+        let (net_tx, mut net_rx) = mpsc::unbounded_channel();
+        state.connected = false;
+        state.room.is_ready = true;
+
+        prepare_room_state_for_new_track(&mut state, &net_tx);
+        assert!(!state.room.is_ready);
+
+        while let Ok(cmd) = net_rx.try_recv() {
+            if let NetCommand::Send(msg) = cmd {
+                if matches!(*msg, ClientMessage::State(_)) {
+                    panic!("did not expect ClientMessage::State while disconnected");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn publish_initial_playlist_respects_active_peers_and_existing_playlist() {
+        use syncplay_proto::wire::FileInfo;
+
+        // 1. Empty room -> publishes pending_initial_playlist
+        let (mut state, _watch_rx) = test_app_state();
+        let (net_tx, mut net_rx) = mpsc::unbounded_channel();
+        state.pending_initial_playlist = vec!["ep01.mkv".to_string()];
+        publish_initial_playlist_if_room_empty(&mut state, &net_tx);
+        assert!(state.pending_initial_playlist.is_empty());
+        assert_eq!(state.room.playlist, vec!["ep01.mkv"]);
+        assert_eq!(state.room.playlist_index, Some(0));
+        let mut msg_count = 0;
+        while net_rx.try_recv().is_ok() {
+            msg_count += 1;
+        }
+        assert_eq!(msg_count, 2);
+
+        // 2. Peer already has a file loaded -> discards pending_initial_playlist without publishing
+        let (mut state, _watch_rx) = test_app_state();
+        let (net_tx, mut net_rx) = mpsc::unbounded_channel();
+        state.pending_initial_playlist = vec!["ep01.mkv".to_string()];
+        state.room.users.insert(
+            "bob".to_string(),
+            syncplay_proto::room::RoomUser {
+                username: "bob".to_string(),
+                room: "lobby".to_string(),
+                is_ready: Some(true),
+                controller: false,
+                file: Some(FileInfo {
+                    name: Some("ep01.mkv".to_string()),
+                    duration: Some(1400.0),
+                    size: None,
+                }),
+                position: Some(700.0),
+            },
+        );
+        publish_initial_playlist_if_room_empty(&mut state, &net_tx);
+        assert!(state.pending_initial_playlist.is_empty());
+        assert!(state.room.playlist.is_empty());
+        assert_eq!(state.room.playlist_index, None);
+        assert!(net_rx.try_recv().is_err());
+
+        // 3. Playlist already populated -> discards pending_initial_playlist without overwriting
+        let (mut state, _watch_rx) = test_app_state();
+        let (net_tx, mut net_rx) = mpsc::unbounded_channel();
+        state.pending_initial_playlist = vec!["other.mkv".to_string()];
+        state.room.playlist = vec!["existing.mkv".to_string()];
+        state.room.playlist_index = Some(0);
+        publish_initial_playlist_if_room_empty(&mut state, &net_tx);
+        assert!(state.pending_initial_playlist.is_empty());
+        assert_eq!(state.room.playlist, vec!["existing.mkv"]);
+        assert!(net_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn playlist_index_after_move_tracks_active_item() {
+        assert_eq!(playlist_index_after_move(Some(1), 1, 3), Some(3));
+        assert_eq!(playlist_index_after_move(Some(2), 1, 3), Some(1));
+        assert_eq!(playlist_index_after_move(Some(3), 1, 3), Some(2));
+        assert_eq!(playlist_index_after_move(Some(0), 1, 3), Some(0));
+        assert_eq!(playlist_index_after_move(Some(1), 3, 1), Some(2));
+        assert_eq!(playlist_index_after_move(Some(3), 3, 1), Some(1));
+        assert_eq!(playlist_index_after_move(None, 0, 2), None);
+    }
+
+    #[test]
+    fn playlist_index_after_remove_shifts_and_detects_active_removal() {
+        assert_eq!(playlist_index_after_remove(Some(2), 0, 2), (Some(1), false));
+        assert_eq!(playlist_index_after_remove(Some(0), 2, 2), (Some(0), false));
+        assert_eq!(playlist_index_after_remove(Some(1), 1, 2), (Some(1), true));
+        assert_eq!(playlist_index_after_remove(Some(2), 2, 2), (Some(1), true));
+        assert_eq!(playlist_index_after_remove(Some(0), 0, 0), (None, true));
+        assert_eq!(playlist_index_after_remove(None, 0, 2), (None, false));
+    }
+
+    #[test]
+    fn can_control_room_enforces_operator_in_controlled_rooms() {
+        let (mut state, _watch_rx) = test_app_state();
+        state.room.room_name = "lobby".to_string();
+        state.room.is_operator = false;
+        assert!(can_control_room(&state));
+
+        state.room.room_name = "+anime".to_string();
+        assert!(!can_control_room(&state));
+
+        state.room.is_operator = true;
+        assert!(can_control_room(&state));
     }
 }

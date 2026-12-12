@@ -84,6 +84,48 @@ impl RoomState {
         self.users.len() >= 2 && self.users.values().all(|u| u.is_ready == Some(true))
     }
 
+    /// Returns `true` when any peer in the room has a media file loaded.
+    pub fn any_peer_has_file(&self) -> bool {
+        self.users
+            .values()
+            .filter(|u| u.username != self.username)
+            .any(|u| {
+                u.file.as_ref().is_some_and(|f| {
+                    f.name.as_deref().is_some_and(|n| !n.is_empty())
+                        || f.duration.is_some_and(|d| d > 0.0)
+                })
+            })
+    }
+
+    /// Returns `true` when any peer in the room appears to have `local_file` loaded
+    /// (matching raw/hashed filename, or close duration under `DoNotSend` privacy).
+    pub fn any_peer_matches_file(&self, local_file: &LocalMediaFile) -> bool {
+        self.users
+            .values()
+            .filter(|u| u.username != self.username)
+            .any(|u| match files_match(Some(local_file), u.file.as_ref()) {
+                FileMatchStatus::Match | FileMatchStatus::SizeMismatch => true,
+                FileMatchStatus::Unknown => {
+                    local_file.duration > 1.0
+                        && u.file
+                            .as_ref()
+                            .and_then(|f| f.duration)
+                            .is_some_and(|d| d > 1.0 && (d - local_file.duration).abs() <= 5.0)
+                }
+                FileMatchStatus::NameMismatch => false,
+            })
+    }
+
+    /// Returns `true` when any peer in the room has a file whose name matches `raw_name`.
+    pub fn any_peer_has_matching_name(&self, raw_name: &str) -> bool {
+        let probe = LocalMediaFile {
+            name: raw_name.to_string(),
+            duration: 0.0,
+            size: 0,
+        };
+        self.any_peer_matches_file(&probe)
+    }
+
     /// Updates state from the server's `Hello` response.
     pub fn apply_hello(&mut self, hello: &HelloServer) -> Vec<RoomEvent> {
         self.username = hello.username.clone();
@@ -249,9 +291,14 @@ impl RoomState {
                     self.playlist.len()
                 )));
             }
+            let emit_active = if set.playlist_index.is_some() {
+                None
+            } else {
+                self.playlist_index
+            };
             events.push(RoomEvent::PlaylistUpdated {
                 files: self.playlist.clone(),
-                active_index: self.playlist_index,
+                active_index: emit_active,
             });
         }
 
@@ -549,5 +596,128 @@ mod tests {
             ..Default::default()
         });
         assert!(!state.all_users_ready());
+    }
+
+    #[test]
+    fn peer_file_detection_handles_raw_hashed_private_and_mismatch() {
+        use crate::privacy::{encode_file_info, PrivacyMode};
+
+        let mut state = RoomState::new("bob".to_string(), "lobby".to_string(), true);
+        let local = LocalMediaFile {
+            name: "ep01.mkv".to_string(),
+            duration: 1440.0,
+            size: 500_000,
+        };
+
+        // Self having a file does not count as a peer having a file.
+        state.users.insert(
+            "bob".to_string(),
+            RoomUser {
+                username: "bob".to_string(),
+                room: "lobby".to_string(),
+                is_ready: Some(false),
+                controller: false,
+                file: Some(encode_file_info(
+                    &local,
+                    PrivacyMode::SendRaw,
+                    PrivacyMode::SendRaw,
+                )),
+                position: None,
+            },
+        );
+        assert!(!state.any_peer_has_file());
+        assert!(!state.any_peer_matches_file(&local));
+        assert!(!state.any_peer_has_matching_name("ep01.mkv"));
+
+        // Peer with raw matching filename (even different size) matches.
+        let alice_file = LocalMediaFile {
+            name: "ep01.mkv".to_string(),
+            duration: 1440.0,
+            size: 500_123,
+        };
+        state.users.insert(
+            "alice".to_string(),
+            RoomUser {
+                username: "alice".to_string(),
+                room: "lobby".to_string(),
+                is_ready: Some(true),
+                controller: false,
+                file: Some(encode_file_info(
+                    &alice_file,
+                    PrivacyMode::SendRaw,
+                    PrivacyMode::SendRaw,
+                )),
+                position: Some(720.0),
+            },
+        );
+        assert!(state.any_peer_has_file());
+        assert!(state.any_peer_matches_file(&local));
+        assert!(state.any_peer_has_matching_name("ep01.mkv"));
+        assert!(!state.any_peer_has_matching_name("ep02.mkv"));
+
+        // Peer with hashed filename and size matches.
+        state.users.get_mut("alice").unwrap().file = Some(encode_file_info(
+            &local,
+            PrivacyMode::SendHashed,
+            PrivacyMode::SendHashed,
+        ));
+        assert!(state.any_peer_has_file());
+        assert!(state.any_peer_matches_file(&local));
+        assert!(state.any_peer_has_matching_name("ep01.mkv"));
+
+        // Peer with DoNotSend privacy (empty name, matching duration) matches by duration.
+        state.users.get_mut("alice").unwrap().file = Some(encode_file_info(
+            &local,
+            PrivacyMode::DoNotSend,
+            PrivacyMode::DoNotSend,
+        ));
+        assert!(state.any_peer_has_file());
+        assert!(state.any_peer_matches_file(&local));
+        assert!(!state.any_peer_matches_file(&LocalMediaFile {
+            name: "other.mkv".to_string(),
+            duration: 300.0,
+            size: 100,
+        }));
+
+        // Peer with mismatched filename does not match.
+        state.users.get_mut("alice").unwrap().file = Some(FileInfo {
+            name: Some("ep02.mkv".to_string()),
+            duration: Some(1440.0),
+            size: None,
+        });
+        assert!(state.any_peer_has_file());
+        assert!(!state.any_peer_matches_file(&local));
+        assert!(!state.any_peer_has_matching_name("ep01.mkv"));
+    }
+
+    #[test]
+    fn apply_set_defers_active_index_load_when_playlist_index_also_present() {
+        let mut state = RoomState::new("alice".to_string(), "lobby".to_string(), true);
+        state.playlist = vec!["ep01.mkv".to_string(), "ep02.mkv".to_string()];
+        state.playlist_index = Some(0);
+
+        let events = state.apply_set(&SetPacket {
+            playlist_change: Some(PlaylistChange {
+                user: Some("alice".to_string()),
+                files: vec!["ep02.mkv".to_string(), "ep01.mkv".to_string()],
+            }),
+            playlist_index: Some(PlaylistIndex {
+                user: Some("alice".to_string()),
+                index: Some(1),
+            }),
+            ..Default::default()
+        });
+
+        assert_eq!(state.playlist_index, Some(1));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RoomEvent::PlaylistUpdated {
+                active_index: None,
+                ..
+            }
+        )));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, RoomEvent::PlaylistIndexChanged { index: 1 })));
     }
 }

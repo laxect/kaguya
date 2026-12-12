@@ -61,6 +61,7 @@ pub enum MpvEvent {
 #[derive(Debug, Default)]
 struct EchoGuard {
     expected_pause: Option<(bool, Instant)>,
+    last_reported_pause: Option<bool>,
     seek_suppress_until: Option<Instant>,
     expected_seeks: usize,
     pending_user_seek: bool,
@@ -427,8 +428,10 @@ fn handle_property_change(
         "pause" => {
             if let Some(paused) = data.as_bool() {
                 playback.lock().unwrap().paused = paused;
-                let suppressed = guard.lock().unwrap().is_pause_suppressed(paused);
-                if !suppressed {
+                let mut g = guard.lock().unwrap();
+                let suppressed = g.is_pause_suppressed(paused);
+                let prev_reported = g.last_reported_pause.replace(paused);
+                if prev_reported.is_some() && !suppressed && prev_reported != Some(paused) {
                     let _ = tx.send(MpvEvent::UserPauseChanged(paused));
                 }
             }
@@ -436,12 +439,16 @@ fn handle_property_change(
         "time-pos" => {
             if let Some(pos) = data.as_f64() {
                 playback.lock().unwrap().position = pos;
+            } else if data.is_null() {
+                playback.lock().unwrap().position = 0.0;
             }
         }
         "duration" => {
             if let Some(dur) = data.as_f64() {
                 playback.lock().unwrap().duration = dur;
                 let _ = tx.send(MpvEvent::MetadataUpdated);
+            } else if data.is_null() {
+                playback.lock().unwrap().duration = 0.0;
             }
         }
         "filename" => {
@@ -455,6 +462,8 @@ fn handle_property_change(
             if let Some(sz) = data.as_u64() {
                 playback.lock().unwrap().file_size = sz;
                 let _ = tx.send(MpvEvent::MetadataUpdated);
+            } else if data.is_null() {
+                playback.lock().unwrap().file_size = 0;
             }
         }
         "eof-reached" => {
@@ -585,5 +594,70 @@ mod tests {
         assert!(g.take_pending_user_seek());
         assert!(!g.pending_user_seek);
         assert!(!g.take_pending_user_seek());
+    }
+
+    #[test]
+    fn pause_property_change_ignores_initial_and_duplicate_values() {
+        let guard = Arc::new(Mutex::new(EchoGuard::default()));
+        let playback = Arc::new(Mutex::new(LocalPlayback {
+            paused: true,
+            ..Default::default()
+        }));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        // Initial observe_property snapshot does not emit UserPauseChanged.
+        handle_property_change("pause", &json!(true), &guard, &playback, &tx);
+        assert!(playback.lock().unwrap().paused);
+        assert!(rx.try_recv().is_err());
+
+        // Duplicate snapshot with the same value emits nothing.
+        handle_property_change("pause", &json!(true), &guard, &playback, &tx);
+        assert!(rx.try_recv().is_err());
+
+        // Programmatic pause change is suppressed via expected_pause.
+        guard.lock().unwrap().expected_pause =
+            Some((false, Instant::now() + Duration::from_secs(1)));
+        handle_property_change("pause", &json!(false), &guard, &playback, &tx);
+        assert!(!playback.lock().unwrap().paused);
+        assert!(rx.try_recv().is_err());
+
+        // Real user pause toggle (false -> true) emits UserPauseChanged(true).
+        handle_property_change("pause", &json!(true), &guard, &playback, &tx);
+        assert!(playback.lock().unwrap().paused);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MpvEvent::UserPauseChanged(true))
+        ));
+
+        // Real user unpause (true -> false) emits UserPauseChanged(false).
+        handle_property_change("pause", &json!(false), &guard, &playback, &tx);
+        assert!(!playback.lock().unwrap().paused);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MpvEvent::UserPauseChanged(false))
+        ));
+    }
+
+    #[test]
+    fn null_property_changes_clear_stale_playback_metadata() {
+        let guard = Arc::new(Mutex::new(EchoGuard::default()));
+        let playback = Arc::new(Mutex::new(LocalPlayback {
+            position: 123.4,
+            duration: 1440.0,
+            file_size: 987_654,
+            filename: Some("ep01.mkv".to_string()),
+            path: Some("/tmp/ep01.mkv".to_string()),
+            ..Default::default()
+        }));
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        handle_property_change("time-pos", &Value::Null, &guard, &playback, &tx);
+        handle_property_change("duration", &Value::Null, &guard, &playback, &tx);
+        handle_property_change("file-size", &Value::Null, &guard, &playback, &tx);
+
+        let snap = playback.lock().unwrap();
+        assert_eq!(snap.position, 0.0);
+        assert_eq!(snap.duration, 0.0);
+        assert_eq!(snap.file_size, 0);
     }
 }

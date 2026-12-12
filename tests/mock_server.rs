@@ -1142,3 +1142,44 @@ async fn headless_mpv_user_seek_reports_post_seek_position() {
 
     mpv.shutdown().await;
 }
+
+#[tokio::test]
+async fn headless_mpv_startup_emits_no_spurious_pause_event() {
+    let extra_args = vec![
+        "--no-config".to_string(),
+        "--vo=null".to_string(),
+        "--ao=null".to_string(),
+        "--force-window=no".to_string(),
+    ];
+
+    // 1. Idle startup must not emit MpvEvent::UserPauseChanged.
+    let (mut idle_mpv, mut idle_rx) = MpvIpc::spawn_and_connect(&[], &extra_args)
+        .await
+        .expect("idle spawn_and_connect failed");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    while let Ok(ev) = idle_rx.try_recv() {
+        assert!(
+            !matches!(ev, MpvEvent::UserPauseChanged(_)),
+            "unexpected UserPauseChanged on idle mpv startup: {ev:?}"
+        );
+    }
+    assert!(idle_mpv.snapshot().paused);
+    idle_mpv.shutdown().await;
+
+    // 2. Startup with initial media must not emit MpvEvent::UserPauseChanged.
+    let (mut media_mpv, mut media_rx) = MpvIpc::spawn_and_connect(
+        &["av://lavfi:color=c=black:s=64x64:d=3".to_string()],
+        &extra_args,
+    )
+    .await
+    .expect("media spawn_and_connect failed");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    while let Ok(ev) = media_rx.try_recv() {
+        assert!(
+            !matches!(ev, MpvEvent::UserPauseChanged(_)),
+            "unexpected UserPauseChanged on media mpv startup: {ev:?}"
+        );
+    }
+    assert!(media_mpv.snapshot().paused);
+    media_mpv.shutdown().await;
+}
