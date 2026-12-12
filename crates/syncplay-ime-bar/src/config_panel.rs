@@ -212,6 +212,12 @@ fn main() {
         let auto_ready_check = CheckButton::with_label("Auto-ready on media load");
         auto_ready_check.set_active(cfg.default.auto_ready_on_load);
 
+        let auto_play_ready_check = CheckButton::with_label("Auto-play when all users are ready");
+        auto_play_ready_check.set_active(cfg.default.auto_play_when_all_ready);
+
+        let ready_countdown_spin =
+            make_spin(0.0, 60.0, 1.0, 0, cfg.default.ready_countdown_secs as f64);
+
         let pause_on_leave_check = CheckButton::with_label("Pause playback when a peer leaves");
         pause_on_leave_check.set_active(cfg.default.pause_on_leave);
 
@@ -227,14 +233,17 @@ fn main() {
         general_grid.attach(&filename_privacy_dd, 1, 1, 1, 1);
         general_grid.attach(&make_right_label("Filesize privacy:"), 0, 2, 1, 1);
         general_grid.attach(&filesize_privacy_dd, 1, 2, 1, 1);
+        general_grid.attach(&make_right_label("Ready countdown (s):"), 0, 3, 1, 1);
+        general_grid.attach(&ready_countdown_spin, 1, 3, 1, 1);
 
         let general_checks = GtkBox::new(Orientation::Vertical, 6);
         general_checks.set_margin_top(6);
         general_checks.append(&require_tls_check);
         general_checks.append(&auto_ready_check);
+        general_checks.append(&auto_play_ready_check);
         general_checks.append(&pause_on_leave_check);
         general_checks.append(&show_launcher_check);
-        general_grid.attach(&general_checks, 0, 3, 2, 1);
+        general_grid.attach(&general_checks, 0, 4, 2, 1);
 
         notebook.append_page(&general_grid, Some(&Label::new(Some("General"))));
 
@@ -640,6 +649,8 @@ fn main() {
             let filesize_privacy_dd = filesize_privacy_dd.clone();
             let require_tls_check = require_tls_check.clone();
             let auto_ready_check = auto_ready_check.clone();
+            let auto_play_ready_check = auto_play_ready_check.clone();
+            let ready_countdown_spin = ready_countdown_spin.clone();
             let pause_on_leave_check = pause_on_leave_check.clone();
             let show_launcher_check = show_launcher_check.clone();
             let show_hud_check = show_hud_check.clone();
@@ -685,6 +696,8 @@ fn main() {
                         trusted_domains: parse_lines(&read_textview(&domains_tv)),
                         require_tls: require_tls_check.is_active(),
                         auto_ready_on_load: auto_ready_check.is_active(),
+                        auto_play_when_all_ready: auto_play_ready_check.is_active(),
+                        ready_countdown_secs: ready_countdown_spin.value().round() as u64,
                         pause_on_leave: pause_on_leave_check.is_active(),
                         filename_privacy: ConfigPrivacyMode::from_index(
                             filename_privacy_dd.selected(),

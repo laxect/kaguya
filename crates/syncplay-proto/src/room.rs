@@ -79,6 +79,11 @@ impl RoomState {
         self.room_name.starts_with('+')
     }
 
+    /// Returns `true` when at least two users are in the room and every user is ready.
+    pub fn all_users_ready(&self) -> bool {
+        self.users.len() >= 2 && self.users.values().all(|u| u.is_ready == Some(true))
+    }
+
     /// Updates state from the server's `Hello` response.
     pub fn apply_hello(&mut self, hello: &HelloServer) -> Vec<RoomEvent> {
         self.username = hello.username.clone();
@@ -442,5 +447,107 @@ mod tests {
             ..Default::default()
         });
         assert!(state.users["bob"].controller);
+    }
+
+    #[test]
+    fn all_users_ready_requires_at_least_two_users_all_ready() {
+        let mut state = RoomState::new("alice".to_string(), "lobby".to_string(), true);
+        assert!(!state.all_users_ready());
+
+        // Single ready user is not enough.
+        let mut list = ListResponse::new();
+        let mut lobby = BTreeMap::new();
+        lobby.insert(
+            "alice".to_string(),
+            ListedUser {
+                is_ready: Some(true),
+                ..Default::default()
+            },
+        );
+        list.insert("lobby".to_string(), lobby);
+        state.apply_list(&list);
+        assert!(!state.all_users_ready());
+
+        // Second user joins not ready -> false.
+        let mut join_bob = BTreeMap::new();
+        join_bob.insert(
+            "bob".to_string(),
+            UserDiff {
+                room: Some(RoomRef {
+                    name: "lobby".to_string(),
+                    password: None,
+                }),
+                event: Some(UserEvent {
+                    joined: Some(true),
+                    left: None,
+                }),
+                is_ready: Some(false),
+                ..Default::default()
+            },
+        );
+        state.apply_set(&SetPacket {
+            user: Some(join_bob),
+            ..Default::default()
+        });
+        assert!(!state.all_users_ready());
+
+        // Second user becomes ready -> true.
+        state.apply_set(&SetPacket {
+            ready: Some(ReadyState {
+                username: Some("bob".to_string()),
+                is_ready: Some(true),
+                manually_initiated: Some(true),
+                set_by: None,
+            }),
+            ..Default::default()
+        });
+        assert!(state.all_users_ready());
+
+        // Third unready user joins -> false.
+        let mut join_carol = BTreeMap::new();
+        join_carol.insert(
+            "carol".to_string(),
+            UserDiff {
+                room: Some(RoomRef {
+                    name: "lobby".to_string(),
+                    password: None,
+                }),
+                event: Some(UserEvent {
+                    joined: Some(true),
+                    left: None,
+                }),
+                is_ready: Some(false),
+                ..Default::default()
+            },
+        );
+        state.apply_set(&SetPacket {
+            user: Some(join_carol),
+            ..Default::default()
+        });
+        assert!(!state.all_users_ready());
+
+        // Third user becomes ready -> true.
+        state.apply_set(&SetPacket {
+            ready: Some(ReadyState {
+                username: Some("carol".to_string()),
+                is_ready: Some(true),
+                manually_initiated: Some(true),
+                set_by: None,
+            }),
+            ..Default::default()
+        });
+        assert!(state.all_users_ready());
+
+        // One user becomes not ready -> false.
+        state.apply_set(&SetPacket {
+            ready: Some(ReadyState {
+                username: Some("alice".to_string()),
+                is_ready: Some(false),
+                manually_initiated: Some(true),
+                set_by: None,
+            }),
+            ..Default::default()
+        });
+        assert!(!state.all_users_ready());
     }
 }

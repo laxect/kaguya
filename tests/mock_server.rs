@@ -7,7 +7,7 @@ use rcgen::generate_simple_self_signed;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::ServerConfig;
 use serde_json::{json, Value};
-use syncplay_mpv::mpv_ipc::resolve_lua_script_path;
+use syncplay_mpv::mpv_ipc::{resolve_lua_script_path, MpvEvent, MpvIpc};
 use syncplay_proto::privacy::{encode_file_info, LocalMediaFile, PrivacyMode};
 use syncplay_proto::room::{RoomEvent, RoomState};
 use syncplay_proto::sync_engine::{SyncAction, SyncConfig, SyncEngine};
@@ -560,6 +560,7 @@ async fn headless_mpv_lua_ipc_roundtrip() {
         "danmaku_lanes": 10,
         "ime_available": false,
         "config_revision": 0,
+        "ready_countdown_secs": null,
         "users": [{"username": "alice", "is_ready": false, "controller": false, "file_name": "ep01.mkv", "match_status": "match"}],
         "playlist": [{"name": "ep01.mkv", "available": true}],
         "playlist_index": 0,
@@ -779,6 +780,7 @@ async fn headless_mpv_hud_autohides_while_playing() {
         "danmaku_lanes": 10,
         "ime_available": false,
         "config_revision": 0,
+        "ready_countdown_secs": 3,
         "users": [{"username": "alice", "is_ready": false, "controller": false, "file_name": "ep01.mkv", "match_status": "match"}],
         "playlist": [],
         "playlist_index": null,
@@ -944,6 +946,7 @@ async fn headless_mpv_hud_autohides_while_playing() {
         "danmaku_lanes": 10,
         "ime_available": false,
         "config_revision": 1,
+        "ready_countdown_secs": null,
         "users": [{"username": "alice", "is_ready": false, "controller": false, "file_name": "ep01.mkv", "match_status": "match"}],
         "playlist": [],
         "playlist_index": null,
@@ -962,4 +965,180 @@ async fn headless_mpv_hud_autohides_while_playing() {
     let _ = send_ipc_json(&mut w, json!({ "command": ["quit"] })).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn headless_mpv_stays_paused_on_initial_and_loaded_file() {
+    let extra_args = vec![
+        "--no-config".to_string(),
+        "--vo=null".to_string(),
+        "--ao=null".to_string(),
+        "--force-window=no".to_string(),
+    ];
+    let (mut mpv, mut rx) = MpvIpc::spawn_and_connect(
+        &["av://lavfi:color=c=black:s=64x64:d=10".to_string()],
+        &extra_args,
+    )
+    .await
+    .expect("spawn_and_connect with headless mpv failed");
+
+    let initial_loaded = tokio::time::timeout(Duration::from_secs(5), async {
+        if mpv.snapshot().filename.is_some() {
+            return true;
+        }
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev, MpvEvent::FileLoaded { .. })
+                || (matches!(ev, MpvEvent::MetadataUpdated) && mpv.snapshot().filename.is_some())
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(initial_loaded, "initial file was not observed on mpv IPC");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        mpv.snapshot().paused,
+        "initial loaded file must remain paused"
+    );
+
+    // Unpause, then load a new file and confirm it resets to paused.
+    mpv.set_pause(false).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(!mpv.snapshot().paused);
+
+    mpv.load_file("av://lavfi:color=c=black:s=64x64:d=5")
+        .await
+        .unwrap();
+    let second_loaded = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev, MpvEvent::FileLoaded { .. }) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(second_loaded, "did not observe second FileLoaded event");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        mpv.snapshot().paused,
+        "newly loaded file must stay paused instead of auto-playing"
+    );
+
+    mpv.shutdown().await;
+}
+
+#[tokio::test]
+async fn headless_mpv_user_seek_reports_post_seek_position() {
+    let extra_args = vec![
+        "--no-config".to_string(),
+        "--vo=null".to_string(),
+        "--ao=null".to_string(),
+        "--force-window=no".to_string(),
+    ];
+    let (mut mpv, mut rx) = MpvIpc::spawn_and_connect(
+        &["av://lavfi:color=c=black:s=64x64:d=60".to_string()],
+        &extra_args,
+    )
+    .await
+    .expect("spawn_and_connect with headless mpv failed");
+
+    let initial_loaded = tokio::time::timeout(Duration::from_secs(5), async {
+        if mpv.snapshot().filename.is_some() {
+            return true;
+        }
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev, MpvEvent::FileLoaded { .. })
+                || (matches!(ev, MpvEvent::MetadataUpdated) && mpv.snapshot().filename.is_some())
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(initial_loaded, "initial file was not observed on mpv IPC");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    while rx.try_recv().is_ok() {}
+
+    // 1. User seek forward while paused reports post-seek timestamp (~10s).
+    mpv.send_command(json!(["seek", 10.0, "absolute"]))
+        .await
+        .unwrap();
+    let paused_seek = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = rx.recv().await {
+            if let MpvEvent::UserSeek(pos) = ev {
+                return Some(pos);
+            }
+        }
+        None
+    })
+    .await
+    .unwrap_or(None);
+    let paused_pos = paused_seek.expect("did not observe UserSeek while paused");
+    assert!(
+        (9.0..=11.0).contains(&paused_pos),
+        "expected paused UserSeek near 10.0, got {paused_pos}"
+    );
+
+    // 2. User seek forward while playing reports post-seek timestamp (~25s).
+    mpv.set_pause(false).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    while rx.try_recv().is_ok() {}
+
+    mpv.send_command(json!(["seek", 25.0, "absolute"]))
+        .await
+        .unwrap();
+    let playing_seek = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = rx.recv().await {
+            if let MpvEvent::UserSeek(pos) = ev {
+                return Some(pos);
+            }
+        }
+        None
+    })
+    .await
+    .unwrap_or(None);
+    let playing_pos = playing_seek.expect("did not observe UserSeek while playing");
+    assert!(
+        (24.0..=26.5).contains(&playing_pos),
+        "expected playing UserSeek near 25.0, got {playing_pos}"
+    );
+
+    // 3. Daemon seek_absolute is suppressed, and a subsequent user seek still reports (~48s).
+    mpv.seek_absolute(35.0).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    while let Ok(ev) = rx.try_recv() {
+        assert!(
+            !matches!(ev, MpvEvent::UserSeek(_)),
+            "daemon seek_absolute must not emit UserSeek: {ev:?}"
+        );
+    }
+
+    mpv.send_command(json!(["seek", 48.0, "absolute"]))
+        .await
+        .unwrap();
+    let post_daemon_seek = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = rx.recv().await {
+            if let MpvEvent::UserSeek(pos) = ev {
+                return Some(pos);
+            }
+        }
+        None
+    })
+    .await
+    .unwrap_or(None);
+    let post_daemon_pos =
+        post_daemon_seek.expect("did not observe UserSeek after daemon seek_absolute");
+    assert!(
+        (47.0..=50.0).contains(&post_daemon_pos),
+        "expected UserSeek near 48.0 after daemon seek, got {post_daemon_pos}"
+    );
+
+    mpv.shutdown().await;
 }

@@ -96,11 +96,36 @@ struct UiStateSnapshot {
     danmaku_lanes: usize,
     ime_available: bool,
     config_revision: u64,
+    ready_countdown_secs: Option<u64>,
     users: Vec<UiUserEntry>,
     playlist: Vec<UiPlaylistEntry>,
     playlist_index: Option<usize>,
     feed: Vec<UiFeedEntry>,
     profiles: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ReadyCountdown {
+    starts_at: Instant,
+    last_announced_secs: u64,
+}
+
+impl ReadyCountdown {
+    fn start(now: Instant, delay_secs: u64) -> Self {
+        Self {
+            starts_at: now + Duration::from_secs(delay_secs),
+            last_announced_secs: delay_secs,
+        }
+    }
+
+    fn remaining_secs(&self, now: Instant) -> u64 {
+        if now >= self.starts_at {
+            0
+        } else {
+            let rem_ms = self.starts_at.duration_since(now).as_millis();
+            rem_ms.div_ceil(1000) as u64
+        }
+    }
 }
 
 struct AppState {
@@ -120,6 +145,8 @@ struct AppState {
     ime_available: bool,
     config_revision: u64,
     config_dialog_open: bool,
+    last_all_users_ready: bool,
+    ready_countdown: Option<ReadyCountdown>,
 }
 
 impl AppState {
@@ -164,7 +191,16 @@ impl AppState {
             ime_available,
             config_revision: 0,
             config_dialog_open: false,
+            last_all_users_ready: false,
+            ready_countdown: None,
         }
+    }
+
+    fn ready_countdown_remaining(&self) -> Option<u64> {
+        self.ready_countdown
+            .as_ref()
+            .map(|c| c.remaining_secs(Instant::now()))
+            .filter(|&s| s > 0)
     }
 
     fn connect_config(&self) -> ConnectConfig {
@@ -276,6 +312,7 @@ impl AppState {
             danmaku_lanes: self.opts.config.ui.danmaku_lanes,
             ime_available: self.ime_available,
             config_revision: self.config_revision,
+            ready_countdown_secs: self.ready_countdown_remaining(),
             users,
             playlist,
             playlist_index: self.room.playlist_index,
@@ -395,6 +432,7 @@ pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error + Sen
                 }
             }
             _ = ui_ticker.tick() => {
+                tick_ready_countdown(&mut state, &mpv, &net_cmd_tx).await;
                 if state.ui_dirty {
                     let pb = mpv.snapshot();
                     let snap = state.build_ui_snapshot(&pb);
@@ -507,6 +545,8 @@ async fn handle_net_inbound(
         NetInbound::Connected { hello, tls_active } => {
             state.connected = true;
             state.reconnecting = false;
+            state.last_all_users_ready = false;
+            cancel_ready_countdown(state, mpv, false).await;
             state.room.tls_active = tls_active;
             state.room.users.clear();
             let events = state.room.apply_hello(&hello);
@@ -518,7 +558,7 @@ async fn handle_net_inbound(
                 state.room.room_name
             ));
             for ev in events {
-                process_room_event(ev, state, mpv).await;
+                process_room_event(ev, state, mpv, net_tx).await;
             }
 
             // Send current file metadata if media is loaded
@@ -572,6 +612,7 @@ async fn handle_net_inbound(
                 let files = std::mem::take(&mut state.pending_initial_playlist);
                 state.room.playlist = files.clone();
                 state.room.playlist_index = Some(0);
+                state.last_loaded_playlist_item = files.first().cloned();
                 let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
                     playlist_change: Some(PlaylistChange { user: None, files }),
                     ..Default::default()
@@ -593,6 +634,8 @@ async fn handle_net_inbound(
             }
             state.connected = false;
             state.reconnecting = true;
+            state.last_all_users_ready = false;
+            cancel_ready_countdown(state, mpv, false).await;
             state.ui_dirty = true;
         }
         NetInbound::Message(msg) => match msg {
@@ -603,11 +646,24 @@ async fn handle_net_inbound(
                     state
                         .sync
                         .on_server_state(&pkt, pb.position, pb.paused, unix_now_secs());
+                let is_server_forced = pkt
+                    .ignoring_on_the_fly
+                    .as_ref()
+                    .and_then(|i| i.server)
+                    .filter(|&s| s > 0)
+                    .is_some();
+                let local_seek_in_progress = mpv.is_user_seeking() && !is_server_forced;
 
                 for action in actions {
                     match action {
                         SyncAction::SetPaused(paused) => {
                             let _ = mpv.set_pause(paused).await;
+                            if paused {
+                                set_not_ready(state, net_tx);
+                                cancel_ready_countdown(state, mpv, true).await;
+                            } else {
+                                cancel_ready_countdown(state, mpv, false).await;
+                            }
                             if let Some(by) = pkt.playstate.as_ref().and_then(|p| p.set_by.as_ref())
                             {
                                 if by != &state.room.username {
@@ -617,6 +673,9 @@ async fn handle_net_inbound(
                             }
                         }
                         SyncAction::HardSeek(pos) => {
+                            if local_seek_in_progress {
+                                continue;
+                            }
                             let _ = mpv.seek_absolute(pos).await;
                             if let Some(by) = pkt.playstate.as_ref().and_then(|p| p.set_by.as_ref())
                             {
@@ -635,6 +694,9 @@ async fn handle_net_inbound(
                             }
                         }
                         SyncAction::SetSpeed(speed) => {
+                            if local_seek_in_progress {
+                                continue;
+                            }
                             let _ = mpv.set_speed(speed).await;
                             state.ui_dirty = true;
                         }
@@ -648,18 +710,20 @@ async fn handle_net_inbound(
             }
             ServerMessage::List(list) => {
                 state.room.apply_list(&list);
+                reconcile_ready_countdown(state, mpv, net_tx).await;
                 state.ui_dirty = true;
             }
             ServerMessage::Set(set) => {
                 let events = state.room.apply_set(&set);
                 for ev in events {
-                    process_room_event(ev, state, mpv).await;
+                    process_room_event(ev, state, mpv, net_tx).await;
                 }
+                reconcile_ready_countdown(state, mpv, net_tx).await;
                 state.ui_dirty = true;
             }
             ServerMessage::Chat(chat) => {
                 let ev = state.room.apply_chat(&chat);
-                process_room_event(ev, state, mpv).await;
+                process_room_event(ev, state, mpv, net_tx).await;
             }
             ServerMessage::Error(err) => {
                 state.push_notice(format!("Server error: {}", err.message));
@@ -670,7 +734,12 @@ async fn handle_net_inbound(
     }
 }
 
-async fn process_room_event(ev: RoomEvent, state: &mut AppState, mpv: &MpvIpc) {
+async fn process_room_event(
+    ev: RoomEvent,
+    state: &mut AppState,
+    mpv: &MpvIpc,
+    net_tx: &mpsc::UnboundedSender<NetCommand>,
+) {
     match ev {
         RoomEvent::Chat { username, message } => {
             state.push_chat(username, message);
@@ -686,6 +755,7 @@ async fn process_room_event(ev: RoomEvent, state: &mut AppState, mpv: &MpvIpc) {
                 let pb = mpv.snapshot();
                 if !pb.paused {
                     let _ = mpv.set_pause(true).await;
+                    set_not_ready(state, net_tx);
                     state.push_notice("Paused playback because a peer left");
                 }
             }
@@ -718,11 +788,16 @@ async fn load_playlist_index(idx: usize, state: &mut AppState, mpv: &MpvIpc) {
         return;
     };
 
-    if state.last_loaded_playlist_item.as_deref() == Some(&entry) {
-        let pb = mpv.snapshot();
-        if pb.filename.as_deref().map(|f| f == entry).unwrap_or(false) {
-            return;
-        }
+    let pb = mpv.snapshot();
+    if pb
+        .filename
+        .as_deref()
+        .or(pb.path.as_deref())
+        .map(|f| sanitize_media_name(f) == entry)
+        .unwrap_or(false)
+    {
+        state.last_loaded_playlist_item = Some(entry);
+        return;
     }
 
     match state.media_index.resolve_entry(&entry) {
@@ -763,6 +838,12 @@ async fn handle_mpv_event(
 ) {
     match event {
         MpvEvent::UserPauseChanged(paused) => {
+            if paused {
+                set_not_ready(state, net_tx);
+                cancel_ready_countdown(state, mpv, true).await;
+            } else {
+                cancel_ready_countdown(state, mpv, false).await;
+            }
             let pb = mpv.snapshot();
             let pkt = state
                 .sync
@@ -797,6 +878,7 @@ async fn handle_mpv_event(
                 .unwrap_or_default();
 
             if !raw_name.is_empty() {
+                cancel_ready_countdown(state, mpv, true).await;
                 let local = LocalMediaFile {
                     name: raw_name.clone(),
                     duration,
@@ -808,17 +890,29 @@ async fn handle_mpv_event(
                     ..Default::default()
                 })));
 
-                if state.opts.config.default.auto_ready_on_load && !state.room.is_ready {
-                    state.room.is_ready = true;
-                    let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
-                        ready: Some(ReadyState {
-                            username: None,
-                            is_ready: Some(true),
-                            manually_initiated: Some(false),
-                            set_by: None,
-                        }),
-                        ..Default::default()
-                    })));
+                if external_drop {
+                    reset_room_for_new_track(state, mpv, net_tx).await;
+                }
+
+                if state.opts.config.default.auto_ready_on_load {
+                    if !state.room.is_ready {
+                        state.room.is_ready = true;
+                        if let Some(u) = state.room.users.get_mut(&state.room.username) {
+                            u.is_ready = Some(true);
+                        }
+                        let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
+                            ready: Some(ReadyState {
+                                username: None,
+                                is_ready: Some(true),
+                                manually_initiated: Some(false),
+                                set_by: None,
+                            }),
+                            ..Default::default()
+                        })));
+                        reconcile_ready_countdown(state, mpv, net_tx).await;
+                    }
+                } else {
+                    reset_ready_if_manual_mode(state, net_tx);
                 }
 
                 if external_drop && (!state.room.is_controlled_room() || state.room.is_operator) {
@@ -868,6 +962,7 @@ async fn handle_mpv_event(
                 if next_idx < state.room.playlist.len()
                     && (!state.room.is_controlled_room() || state.room.is_operator)
                 {
+                    reset_room_for_new_track(state, mpv, net_tx).await;
                     let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
                         playlist_index: Some(PlaylistIndex {
                             user: None,
@@ -919,6 +1014,9 @@ async fn handle_ui_command(
         "toggle_ready" => {
             let next = !state.room.is_ready;
             state.room.is_ready = next;
+            if let Some(u) = state.room.users.get_mut(&state.room.username) {
+                u.is_ready = Some(next);
+            }
             let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
                 ready: Some(ReadyState {
                     username: None,
@@ -928,6 +1026,10 @@ async fn handle_ui_command(
                 }),
                 ..Default::default()
             })));
+            if !next {
+                cancel_ready_countdown(state, mpv, true).await;
+            }
+            reconcile_ready_countdown(state, mpv, net_tx).await;
             state.ui_dirty = true;
         }
         "open_ime" => {
@@ -1070,7 +1172,13 @@ async fn handle_ui_command(
         "playlist_select" => {
             if let Some(idx) = args.get("index").and_then(Value::as_u64) {
                 let idx = idx as usize;
-                if idx < state.room.playlist.len() {
+                if let Some(target_entry) = state.room.playlist.get(idx).cloned() {
+                    let current_loaded = local_media_from_playback(&mpv.snapshot()).map(|m| m.name);
+                    let same_as_active = state.room.playlist_index == Some(idx)
+                        && current_loaded.as_deref() == Some(target_entry.as_str());
+                    if !same_as_active {
+                        reset_room_for_new_track(state, mpv, net_tx).await;
+                    }
                     let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
                         playlist_index: Some(PlaylistIndex {
                             user: None,
@@ -1162,23 +1270,62 @@ async fn handle_ime_event(
     }
 }
 
+fn plan_playlist_append(
+    playlist: &mut Vec<String>,
+    current_loaded: Option<&str>,
+    new_names: &[String],
+) -> (Option<usize>, bool) {
+    if !playlist.is_empty() {
+        playlist.extend(new_names.iter().cloned());
+        return (None, false);
+    }
+    if let Some(cur) = current_loaded.filter(|s| !s.is_empty()) {
+        playlist.push(cur.to_string());
+        for name in new_names {
+            if name != cur {
+                playlist.push(name.clone());
+            }
+        }
+        return (Some(0), false);
+    }
+    playlist.extend(new_names.iter().cloned());
+    (Some(0), true)
+}
+
 async fn add_files_to_playlist(
     paths: &[PathBuf],
     state: &mut AppState,
     net_tx: &mpsc::UnboundedSender<NetCommand>,
     mpv: &MpvIpc,
 ) {
-    let was_empty = state.room.playlist.is_empty();
-    let mut added_count = 0usize;
+    let mut added_names = Vec::new();
     for path in paths {
         state.media_index.register_explicit_file(path);
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            state.room.playlist.push(name.to_string());
-            added_count += 1;
+            added_names.push(name.to_string());
         }
     }
-    if added_count == 0 {
+    if added_names.is_empty() {
         return;
+    }
+
+    let added_count = added_names.len();
+    let current_loaded = local_media_from_playback(&mpv.snapshot()).map(|m| m.name);
+    let (new_index, switching_to_new_track) = plan_playlist_append(
+        &mut state.room.playlist,
+        current_loaded.as_deref(),
+        &added_names,
+    );
+
+    if switching_to_new_track {
+        reset_room_for_new_track(state, mpv, net_tx).await;
+    }
+
+    if let Some(idx) = new_index {
+        state.room.playlist_index = Some(idx);
+        if !switching_to_new_track {
+            state.last_loaded_playlist_item = current_loaded;
+        }
     }
 
     let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
@@ -1188,11 +1335,11 @@ async fn add_files_to_playlist(
         }),
         ..Default::default()
     })));
-    if was_empty {
+    if let Some(idx) = new_index {
         let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
             playlist_index: Some(PlaylistIndex {
                 user: None,
-                index: Some(0),
+                index: Some(idx),
             }),
             ..Default::default()
         })));
@@ -1285,6 +1432,10 @@ async fn apply_live_config(
             let _ = conn_cfg_tx.send(state.connect_config());
             let _ = net_tx.send(NetCommand::Reconnect);
         }
+    }
+
+    if !new_cfg.default.auto_play_when_all_ready {
+        cancel_ready_countdown(state, mpv, true).await;
     }
 
     state.opts.config = new_cfg;
@@ -1425,5 +1576,301 @@ fn format_time(secs: f64) -> String {
         format!("{h:02}:{m:02}:{s:02}")
     } else {
         format!("{m:02}:{s:02}")
+    }
+}
+
+fn prepare_room_state_for_new_track(
+    state: &mut AppState,
+    net_tx: &mpsc::UnboundedSender<NetCommand>,
+) {
+    reset_ready_if_manual_mode(state, net_tx);
+    let pkt = state.sync.on_local_change(0.0, true, true, unix_now_secs());
+    let _ = net_tx.send(NetCommand::send(ClientMessage::State(pkt)));
+}
+
+async fn reset_room_for_new_track(
+    state: &mut AppState,
+    mpv: &MpvIpc,
+    net_tx: &mpsc::UnboundedSender<NetCommand>,
+) {
+    let _ = mpv.set_pause(true).await;
+    if mpv.snapshot().position > 0.2 {
+        let _ = mpv.seek_absolute(0.0).await;
+    }
+    cancel_ready_countdown(state, mpv, true).await;
+    prepare_room_state_for_new_track(state, net_tx);
+}
+
+fn set_not_ready(state: &mut AppState, net_tx: &mpsc::UnboundedSender<NetCommand>) -> bool {
+    if !state.room.is_ready {
+        return false;
+    }
+    state.room.is_ready = false;
+    state.last_all_users_ready = false;
+    if let Some(u) = state.room.users.get_mut(&state.room.username) {
+        u.is_ready = Some(false);
+    }
+    let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
+        ready: Some(ReadyState {
+            username: None,
+            is_ready: Some(false),
+            manually_initiated: Some(false),
+            set_by: None,
+        }),
+        ..Default::default()
+    })));
+    state.ui_dirty = true;
+    true
+}
+
+fn reset_ready_if_manual_mode(state: &mut AppState, net_tx: &mpsc::UnboundedSender<NetCommand>) {
+    if !state.opts.config.default.auto_ready_on_load {
+        set_not_ready(state, net_tx);
+    }
+}
+
+async fn cancel_ready_countdown(state: &mut AppState, mpv: &MpvIpc, announce: bool) {
+    if state.ready_countdown.take().is_some() {
+        state.ui_dirty = true;
+        if announce {
+            state.push_notice("Auto-play countdown canceled");
+            let _ = mpv.send_toast("Auto-play countdown canceled").await;
+        }
+    }
+}
+
+async fn start_playback_after_countdown(
+    state: &mut AppState,
+    mpv: &MpvIpc,
+    net_tx: &mpsc::UnboundedSender<NetCommand>,
+) {
+    if state.room.is_controlled_room() && !state.room.is_operator {
+        return;
+    }
+    let pb = mpv.snapshot();
+    let _ = mpv.set_pause(false).await;
+    let pkt = state
+        .sync
+        .on_local_change(pb.position, false, false, unix_now_secs());
+    let _ = net_tx.send(NetCommand::send(ClientMessage::State(pkt)));
+    state.push_notice("All users ready — starting playback");
+    let _ = mpv.send_toast("Starting playback!").await;
+    state.ui_dirty = true;
+}
+
+async fn reconcile_ready_countdown(
+    state: &mut AppState,
+    mpv: &MpvIpc,
+    net_tx: &mpsc::UnboundedSender<NetCommand>,
+) {
+    let now_all_ready = state.connected && state.room.all_users_ready();
+    let was_all_ready = state.last_all_users_ready;
+    state.last_all_users_ready = now_all_ready;
+
+    if !now_all_ready {
+        cancel_ready_countdown(state, mpv, true).await;
+        return;
+    }
+
+    if !was_all_ready && state.opts.config.default.auto_play_when_all_ready {
+        let pb = mpv.snapshot();
+        if pb.paused && (pb.filename.is_some() || pb.path.is_some()) {
+            let secs = state.opts.config.default.ready_countdown_secs;
+            if secs == 0 {
+                start_playback_after_countdown(state, mpv, net_tx).await;
+            } else {
+                state.ready_countdown = Some(ReadyCountdown::start(Instant::now(), secs));
+                state.push_notice(format!("All users ready — starting playback in {secs}s"));
+                let _ = mpv
+                    .send_toast(&format!("All users ready — starting in {secs}..."))
+                    .await;
+                state.ui_dirty = true;
+            }
+        }
+    }
+}
+
+async fn tick_ready_countdown(
+    state: &mut AppState,
+    mpv: &MpvIpc,
+    net_tx: &mpsc::UnboundedSender<NetCommand>,
+) {
+    let Some(countdown) = state.ready_countdown.as_ref() else {
+        return;
+    };
+    let last_announced = countdown.last_announced_secs;
+    let remaining = countdown.remaining_secs(Instant::now());
+
+    let pb = mpv.snapshot();
+    if !pb.paused {
+        cancel_ready_countdown(state, mpv, false).await;
+        return;
+    }
+
+    if !state.connected
+        || !state.opts.config.default.auto_play_when_all_ready
+        || !state.room.all_users_ready()
+        || (pb.filename.is_none() && pb.path.is_none())
+    {
+        cancel_ready_countdown(state, mpv, true).await;
+        return;
+    }
+
+    if remaining == 0 {
+        state.ready_countdown = None;
+        start_playback_after_countdown(state, mpv, net_tx).await;
+    } else if remaining < last_announced {
+        if let Some(c) = state.ready_countdown.as_mut() {
+            c.last_announced_secs = remaining;
+        }
+        let _ = mpv
+            .send_toast(&format!("All users ready — starting in {remaining}..."))
+            .await;
+        state.ui_dirty = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ready_countdown_rounds_up_and_expires() {
+        let start = Instant::now();
+        let cd = ReadyCountdown::start(start, 3);
+        assert_eq!(cd.remaining_secs(start), 3);
+        assert_eq!(cd.remaining_secs(start + Duration::from_millis(1)), 3);
+        assert_eq!(cd.remaining_secs(start + Duration::from_millis(999)), 3);
+        assert_eq!(cd.remaining_secs(start + Duration::from_millis(1000)), 2);
+        assert_eq!(cd.remaining_secs(start + Duration::from_millis(2500)), 1);
+        assert_eq!(cd.remaining_secs(start + Duration::from_millis(3000)), 0);
+        assert_eq!(cd.remaining_secs(start + Duration::from_millis(3500)), 0);
+    }
+
+    fn test_app_state() -> (AppState, mpsc::UnboundedReceiver<()>) {
+        let (watch_tx, watch_rx) = mpsc::unbounded_channel();
+        let mut cfg = AppConfig::default();
+        cfg.default.media_dirs = Vec::new();
+        let opts = RunOptions {
+            config: cfg,
+            config_path: PathBuf::from("/tmp/syncplay-test-config.toml"),
+            profile_name: "public".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 8999,
+            username: "alice".to_string(),
+            room: "lobby".to_string(),
+            server_password: None,
+            require_tls: false,
+            use_ime_bar: false,
+            ipc_socket: None,
+            media_args: Vec::new(),
+            extra_mpv_args: Vec::new(),
+            extra_ca_certs: Vec::new(),
+        };
+        (AppState::new(opts, watch_tx, false), watch_rx)
+    }
+
+    #[test]
+    fn set_not_ready_resets_state_and_emits_packet() {
+        let (mut state, _watch_rx) = test_app_state();
+        let (net_tx, mut net_rx) = mpsc::unbounded_channel();
+        state.room.is_ready = true;
+        state.last_all_users_ready = true;
+        state.room.users.insert(
+            "alice".to_string(),
+            syncplay_proto::room::RoomUser {
+                username: "alice".to_string(),
+                room: "lobby".to_string(),
+                is_ready: Some(true),
+                controller: false,
+                file: None,
+                position: None,
+            },
+        );
+
+        assert!(set_not_ready(&mut state, &net_tx));
+        assert!(!state.room.is_ready);
+        assert!(!state.last_all_users_ready);
+        assert_eq!(state.room.users["alice"].is_ready, Some(false));
+
+        let cmd = net_rx.try_recv().expect("expected Set.ready packet");
+        match cmd {
+            NetCommand::Send(msg) => match *msg {
+                ClientMessage::Set(set) => {
+                    let ready = set.ready.expect("expected ready field");
+                    assert_eq!(ready.is_ready, Some(false));
+                    assert_eq!(ready.manually_initiated, Some(false));
+                }
+                other => panic!("unexpected client message: {other:?}"),
+            },
+            NetCommand::Reconnect => panic!("unexpected reconnect command"),
+        }
+
+        // Calling again when already not ready returns false and emits nothing.
+        assert!(!set_not_ready(&mut state, &net_tx));
+        assert!(net_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn plan_playlist_append_preserves_loaded_media_and_queues_new_files() {
+        // 1. Empty playlist + idle player -> queues at index 0 and switches to new track.
+        let mut pl = Vec::new();
+        let (idx, switching) = plan_playlist_append(&mut pl, None, &["ep01.mkv".to_string()]);
+        assert_eq!(idx, Some(0));
+        assert!(switching);
+        assert_eq!(pl, vec!["ep01.mkv"]);
+
+        // 2. Empty playlist + already loaded video -> keeps loaded video at 0 and appends new file.
+        let mut pl = Vec::new();
+        let (idx, switching) = plan_playlist_append(
+            &mut pl,
+            Some("current.mkv"),
+            &["current.mkv".to_string(), "next.mkv".to_string()],
+        );
+        assert_eq!(idx, Some(0));
+        assert!(!switching);
+        assert_eq!(pl, vec!["current.mkv", "next.mkv"]);
+
+        // 3. Non-empty playlist -> appends without touching active index or switching.
+        let (idx, switching) =
+            plan_playlist_append(&mut pl, Some("current.mkv"), &["ep03.mkv".to_string()]);
+        assert_eq!(idx, None);
+        assert!(!switching);
+        assert_eq!(pl, vec!["current.mkv", "next.mkv", "ep03.mkv"]);
+    }
+
+    #[test]
+    fn prepare_room_state_for_new_track_seeks_to_zero_and_resets_ready() {
+        let (mut state, _watch_rx) = test_app_state();
+        let (net_tx, mut net_rx) = mpsc::unbounded_channel();
+        state.room.is_ready = true;
+
+        prepare_room_state_for_new_track(&mut state, &net_tx);
+        assert!(!state.room.is_ready);
+
+        let mut saw_ready_false = false;
+        let mut saw_zero_seek = false;
+        while let Ok(cmd) = net_rx.try_recv() {
+            if let NetCommand::Send(msg) = cmd {
+                match *msg {
+                    ClientMessage::Set(set) => {
+                        if let Some(r) = set.ready {
+                            assert_eq!(r.is_ready, Some(false));
+                            saw_ready_false = true;
+                        }
+                    }
+                    ClientMessage::State(st) => {
+                        let ps = st.playstate.expect("expected playstate");
+                        assert_eq!(ps.position, Some(0.0));
+                        assert_eq!(ps.paused, Some(true));
+                        assert_eq!(ps.do_seek, Some(true));
+                        saw_zero_seek = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_ready_false);
+        assert!(saw_zero_seek);
     }
 }

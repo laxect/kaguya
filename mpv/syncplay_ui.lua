@@ -30,6 +30,7 @@ local app_state = {
     danmaku_lanes = 10,
     ime_available = false,
     config_revision = 0,
+    ready_countdown_secs = nil,
     users = {},
     playlist = {},
     playlist_index = nil,
@@ -204,16 +205,20 @@ local function render_hud()
         or (app_state.reconnecting and "{\\c&H50B8FF&}[RECONNECTING]{\\c&HFFFFFF&}" or "{\\c&H6060FF&}[OFFLINE]{\\c&HFFFFFF&}")
     local ready_badge = app_state.is_ready and "{\\c&H80E080&}● READY{\\c&HFFFFFF&}" or "{\\c&H909090&}○ NOT READY{\\c&HFFFFFF&}"
     local slow_badge = app_state.slowdown_active and " {\\c&H50D0FF&}[0.95x]{\\c&HFFFFFF&}" or ""
+    local countdown_badge = (type(app_state.ready_countdown_secs) == "number" and app_state.ready_countdown_secs > 0)
+        and string.format(" {\\c&H50E0FF&}[PLAY IN %ds]{\\c&HFFFFFF&}", math.floor(app_state.ready_countdown_secs))
+        or ""
 
     local user_count = #(app_state.users or {})
     local lines = {}
     local header = string.format(
-        "{\\b1}%s #%s (%d){\\b0}  %s%s",
+        "{\\b1}%s #%s (%d){\\b0}  %s%s%s",
         conn_str,
         escape_ass(app_state.room or "lobby"),
         user_count,
         ready_badge,
-        slow_badge
+        slow_badge,
+        countdown_badge
     )
     table.insert(lines, header)
 

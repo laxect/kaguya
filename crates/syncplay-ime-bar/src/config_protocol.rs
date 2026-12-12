@@ -45,6 +45,8 @@ pub struct ConfigDefaultSection {
     pub trusted_domains: Vec<String>,
     pub require_tls: bool,
     pub auto_ready_on_load: bool,
+    pub auto_play_when_all_ready: bool,
+    pub ready_countdown_secs: u64,
     pub pause_on_leave: bool,
     pub filename_privacy: ConfigPrivacyMode,
     pub filesize_privacy: ConfigPrivacyMode,
@@ -61,7 +63,9 @@ impl Default for ConfigDefaultSection {
                 "twitch.tv".to_string(),
             ],
             require_tls: false,
-            auto_ready_on_load: true,
+            auto_ready_on_load: false,
+            auto_play_when_all_ready: true,
+            ready_countdown_secs: 3,
             pause_on_leave: true,
             filename_privacy: ConfigPrivacyMode::SendRaw,
             filesize_privacy: ConfigPrivacyMode::SendRaw,
@@ -222,6 +226,10 @@ pub fn validate_config_payload(cfg: &ConfigPayload) -> Result<(), String> {
         }
     }
 
+    if cfg.default.ready_countdown_secs > 60 {
+        return Err("ready_countdown_secs must be at most 60".to_string());
+    }
+
     let s = &cfg.sync;
     for (label, val) in [
         ("rewind_threshold", s.rewind_threshold),
@@ -284,7 +292,9 @@ mod tests {
                 media_dirs: vec!["~/アニメ".to_string(), "/mnt/videos".to_string()],
                 trusted_domains: vec!["youtube.com".to_string()],
                 require_tls: true,
-                auto_ready_on_load: true,
+                auto_ready_on_load: false,
+                auto_play_when_all_ready: true,
+                ready_countdown_secs: 3,
                 pause_on_leave: false,
                 filename_privacy: ConfigPrivacyMode::SendHashed,
                 filesize_privacy: ConfigPrivacyMode::DoNotSend,

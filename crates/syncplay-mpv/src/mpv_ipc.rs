@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,7 @@ pub struct LocalPlayback {
     pub filename: Option<String>,
     pub file_size: u64,
     pub speed: f64,
+    pub seeking: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +62,8 @@ pub enum MpvEvent {
 struct EchoGuard {
     expected_pause: Option<(bool, Instant)>,
     seek_suppress_until: Option<Instant>,
+    expected_seeks: usize,
+    pending_user_seek: bool,
     expected_load_path: Option<(String, Instant)>,
     last_req_seq: u64,
 }
@@ -78,14 +82,29 @@ impl EchoGuard {
         false
     }
 
-    fn is_seek_suppressed(&mut self) -> bool {
+    fn take_seek_suppressed(&mut self) -> bool {
         if let Some(until) = self.seek_suppress_until {
             if Instant::now() <= until {
+                if self.expected_seeks > 0 {
+                    self.expected_seeks -= 1;
+                    if self.expected_seeks == 0 {
+                        self.seek_suppress_until = None;
+                    }
+                }
                 return true;
             }
+            self.expected_seeks = 0;
             self.seek_suppress_until = None;
         }
         false
+    }
+
+    fn mark_pending_user_seek(&mut self) {
+        self.pending_user_seek = true;
+    }
+
+    fn take_pending_user_seek(&mut self) -> bool {
+        std::mem::replace(&mut self.pending_user_seek, false)
     }
 
     fn take_expected_load_match(&mut self, path: Option<&str>) -> bool {
@@ -132,10 +151,11 @@ impl MpvIpc {
 
         let mut cmd = Command::new("mpv");
         cmd.arg(format!("--input-ipc-server={}", socket_path.display()))
-            .arg(format!("--script={}", lua_path.display()))
+            .arg(format!("--script={}", lua_path.to_string_lossy()))
             .arg("--idle=yes")
             .arg("--keep-open=yes")
-            .arg("--force-window=yes");
+            .arg("--force-window=yes")
+            .arg("--pause=yes");
 
         for arg in extra_mpv_args {
             cmd.arg(arg);
@@ -211,6 +231,7 @@ impl MpvIpc {
             (7, "eof-reached"),
             (8, "speed"),
             (9, "user-data/syncplay/req"),
+            (10, "seeking"),
         ];
         for (id, prop) in props {
             self.send_command(json!(["observe_property", id, prop]))
@@ -221,6 +242,10 @@ impl MpvIpc {
 
     pub fn snapshot(&self) -> LocalPlayback {
         self.playback.lock().unwrap().clone()
+    }
+
+    pub fn is_user_seeking(&self) -> bool {
+        self.guard.lock().unwrap().pending_user_seek
     }
 
     pub async fn set_pause(&self, paused: bool) -> Result<(), MpvError> {
@@ -237,7 +262,9 @@ impl MpvIpc {
         let pos = position.max(0.0);
         {
             let mut g = self.guard.lock().unwrap();
-            g.seek_suppress_until = Some(Instant::now() + Duration::from_millis(850));
+            g.pending_user_seek = false;
+            g.expected_seeks += 1;
+            g.seek_suppress_until = Some(Instant::now() + Duration::from_secs(2));
         }
         self.playback.lock().unwrap().position = pos;
         self.send_command(json!(["seek", pos, "absolute", "exact"]))
@@ -251,14 +278,18 @@ impl MpvIpc {
     }
 
     pub async fn load_file(&self, path_or_url: &str) -> Result<(), MpvError> {
+        self.set_pause(true).await?;
         {
             let mut g = self.guard.lock().unwrap();
             g.expected_load_path = Some((
                 path_or_url.to_string(),
                 Instant::now() + Duration::from_secs(5),
             ));
+            g.pending_user_seek = false;
+            g.expected_seeks = 0;
             g.seek_suppress_until = Some(Instant::now() + Duration::from_millis(900));
         }
+        self.playback.lock().unwrap().position = 0.0;
         self.send_command(json!(["loadfile", path_or_url, "replace"]))
             .await
     }
@@ -347,10 +378,9 @@ fn spawn_reader_task(
                     handle_property_change(prop, data, &guard, &playback, &tx);
                 }
                 "seek" => {
-                    let suppressed = guard.lock().unwrap().is_seek_suppressed();
-                    if !suppressed {
-                        let pos = playback.lock().unwrap().position;
-                        let _ = tx.send(MpvEvent::UserSeek(pos));
+                    let mut g = guard.lock().unwrap();
+                    if !g.take_seek_suppressed() {
+                        g.mark_pending_user_seek();
                     }
                 }
                 "file-loaded" => {
@@ -437,6 +467,15 @@ fn handle_property_change(
                 playback.lock().unwrap().speed = sp;
             }
         }
+        "seeking" => {
+            if let Some(seeking) = data.as_bool() {
+                playback.lock().unwrap().seeking = seeking;
+                if !seeking && guard.lock().unwrap().take_pending_user_seek() {
+                    let pos = playback.lock().unwrap().position;
+                    let _ = tx.send(MpvEvent::UserSeek(pos));
+                }
+            }
+        }
         "user-data/syncplay/req" => {
             if let Ok(req) = serde_json::from_value::<LuaReqPayload>(data.clone()) {
                 let is_fresh = {
@@ -464,11 +503,13 @@ fn handle_property_change(
 }
 
 fn build_runtime_socket_path() -> PathBuf {
+    static NEXT_SOCKET_ID: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_SOCKET_ID.fetch_add(1, Ordering::Relaxed);
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join(format!("syncplay-mpv-{}.sock", std::process::id()))
+    base.join(format!("syncplay-mpv-{}-{seq}.sock", std::process::id()))
 }
 
 async fn wait_for_socket(path: &Path, timeout: Duration) -> Result<UnixStream, MpvError> {
@@ -516,4 +557,33 @@ pub fn resolve_lua_script_path() -> Result<PathBuf, MpvError> {
     }
 
     Err(MpvError::LuaScriptNotFound)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn echo_guard_consumes_expected_seeks_and_tracks_user_seek() {
+        let mut g = EchoGuard {
+            expected_seeks: 2,
+            seek_suppress_until: Some(Instant::now() + Duration::from_secs(2)),
+            ..Default::default()
+        };
+
+        assert!(g.take_seek_suppressed());
+        assert_eq!(g.expected_seeks, 1);
+        assert!(g.seek_suppress_until.is_some());
+
+        assert!(g.take_seek_suppressed());
+        assert_eq!(g.expected_seeks, 0);
+        assert!(g.seek_suppress_until.is_none());
+
+        assert!(!g.take_seek_suppressed());
+        g.mark_pending_user_seek();
+        assert!(g.pending_user_seek);
+        assert!(g.take_pending_user_seek());
+        assert!(!g.pending_user_seek);
+        assert!(!g.take_pending_user_seek());
+    }
 }

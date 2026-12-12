@@ -28,6 +28,8 @@ pub struct DefaultSection {
     pub trusted_domains: Vec<String>,
     pub require_tls: bool,
     pub auto_ready_on_load: bool,
+    pub auto_play_when_all_ready: bool,
+    pub ready_countdown_secs: u64,
     pub pause_on_leave: bool,
     pub filename_privacy: PrivacyMode,
     pub filesize_privacy: PrivacyMode,
@@ -44,7 +46,9 @@ impl Default for DefaultSection {
                 "twitch.tv".to_string(),
             ],
             require_tls: false,
-            auto_ready_on_load: true,
+            auto_ready_on_load: false,
+            auto_play_when_all_ready: true,
+            ready_countdown_secs: 3,
             pause_on_leave: true,
             filename_privacy: PrivacyMode::SendRaw,
             filesize_privacy: PrivacyMode::SendRaw,
@@ -257,6 +261,9 @@ mod tests {
         assert_eq!(parsed.default.profile, "public");
         assert_eq!(parsed.profiles["public"].host, "syncplay.pl");
         assert_eq!(parsed.profiles["public"].port, 8999);
+        assert!(!parsed.default.auto_ready_on_load);
+        assert!(parsed.default.auto_play_when_all_ready);
+        assert_eq!(parsed.default.ready_countdown_secs, 3);
         assert!(parsed.ui.autohide_hud_on_play);
         assert!((parsed.sync.slowdown_rate - 0.95).abs() < 1e-6);
     }
@@ -295,6 +302,8 @@ room = "lobby"
 "#;
         let parsed: AppConfig = toml::from_str(raw).unwrap();
         assert_eq!(parsed.default.filesize_privacy, PrivacyMode::SendHashed);
+        assert!(parsed.default.auto_play_when_all_ready);
+        assert_eq!(parsed.default.ready_countdown_secs, 3);
         assert_eq!(parsed.profiles["public"].username, "gyara");
         assert!(parsed.ui.autohide_hud_on_play);
     }

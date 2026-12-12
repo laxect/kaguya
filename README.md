@@ -131,7 +131,7 @@ You can remap any binding in `~/.config/mpv/input.conf` using the **Binding Name
 
 | Key | Binding Name | Action | Behavior & Notes |
 | :--- | :--- | :--- | :--- |
-| `Alt+r` | `syncplay-toggle-ready` | Toggle Ready / Not Ready | Sends `Set.ready` immediately and updates the HUD / `uosc` menu. |
+| `Alt+r` | `syncplay-toggle-ready` | Toggle Ready / Not Ready | Sends `Set.ready` immediately and updates the HUD / `uosc` menu. Files stay paused and Not Ready when added/loaded, and pausing playback resets readiness to Not Ready; once all users in the room are ready (2+ users), playback starts after `ready_countdown_secs` (default 3s). |
 | `t` | `syncplay-chat-ime` | Open Chat Input (IME) | Opens the warm `syncplay-ime-bar` overlay for full Fcitx5/IBus composition; automatically falls back to `mp.input.get` if unavailable or disabled. |
 | `T` (`Shift+t`) | `syncplay-chat-fast` | Fast Chat Input (Built-in) | Always uses `mpv`'s built-in `mp.input.get` prompt (quick ASCII / paste without leaving `mpv`). |
 | `Alt+s` | `syncplay-cycle-hud` | Cycle Room & Status HUD | Cycles the top-right pill through **Expanded** (room + user list + file match) → **Compact** (header badge only) → **Hidden**. Auto-hides while video is playing; hover the top-right corner or press `Alt+s` to reveal. |
@@ -258,7 +258,9 @@ profile = "public"
 media_dirs = ["~/Videos", "~/Downloads"]
 trusted_domains = ["youtube.com", "youtu.be", "twitch.tv"]
 require_tls = false
-auto_ready_on_load = true
+auto_ready_on_load = false
+auto_play_when_all_ready = true
+ready_countdown_secs = 3
 pause_on_leave = true
 filename_privacy = "SendRaw"     # SendRaw | SendHashed | DoNotSend
 filesize_privacy = "SendRaw"     # SendRaw | SendHashed | DoNotSend
