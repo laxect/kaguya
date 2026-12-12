@@ -52,6 +52,7 @@ pub enum LauncherResponse {
         save_config: bool,
         show_launcher_on_start: bool,
     },
+    OpenSettings,
     Cancel,
 }
 

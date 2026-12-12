@@ -28,6 +28,7 @@ pub struct MediaIndex {
     explicit_files: HashMap<String, PathBuf>,
     exact_map: HashMap<String, PathBuf>,
     lower_map: HashMap<String, PathBuf>,
+    watch_tx: Option<mpsc::UnboundedSender<()>>,
     _watcher: Option<RecommendedWatcher>,
 }
 
@@ -47,6 +48,7 @@ impl MediaIndex {
             explicit_files: HashMap::new(),
             exact_map: HashMap::new(),
             lower_map: HashMap::new(),
+            watch_tx: watch_tx.clone(),
             _watcher: None,
         };
         index.rescan();
@@ -64,6 +66,9 @@ impl MediaIndex {
             .filter(|d| !d.is_empty())
             .collect();
         self.rescan();
+        if let Some(tx) = self.watch_tx.clone() {
+            self.start_watcher(tx);
+        }
     }
 
     /// Registers an explicitly chosen local file (from CLI or KDE portal) even if outside `media_dirs`.

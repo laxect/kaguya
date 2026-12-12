@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::config::AppConfig;
+use crate::config_bridge::{run_config_dialog, ConfigPanelResponse};
 use crate::ime_bridge::{ImeBridge, ImeEvent};
 use crate::media_index::{MediaIndex, ResolvedMedia};
 use crate::mpv_ipc::{LocalPlayback, MpvEvent, MpvIpc};
@@ -29,6 +30,7 @@ const UI_PUSH_INTERVAL: Duration = Duration::from_millis(100);
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     pub config: AppConfig,
+    pub config_path: PathBuf,
     pub profile_name: String,
     pub host: String,
     pub port: u16,
@@ -93,6 +95,7 @@ struct UiStateSnapshot {
     danmaku_font_size: u32,
     danmaku_lanes: usize,
     ime_available: bool,
+    config_revision: u64,
     users: Vec<UiUserEntry>,
     playlist: Vec<UiPlaylistEntry>,
     playlist_index: Option<usize>,
@@ -115,6 +118,8 @@ struct AppState {
     last_loaded_playlist_item: Option<String>,
     pending_initial_playlist: Vec<String>,
     ime_available: bool,
+    config_revision: u64,
+    config_dialog_open: bool,
 }
 
 impl AppState {
@@ -157,6 +162,8 @@ impl AppState {
             last_loaded_playlist_item: None,
             pending_initial_playlist: initial_playlist,
             ime_available,
+            config_revision: 0,
+            config_dialog_open: false,
         }
     }
 
@@ -268,6 +275,7 @@ impl AppState {
             danmaku_font_size: self.opts.config.ui.danmaku_font_size,
             danmaku_lanes: self.opts.config.ui.danmaku_lanes,
             ime_available: self.ime_available,
+            config_revision: self.config_revision,
             users,
             playlist,
             playlist_index: self.room.playlist_index,
@@ -312,6 +320,7 @@ pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error + Sen
     let (mut ime, mut ime_rx) = ImeBridge::spawn_if_enabled(opts.use_ime_bar).await;
     let (watch_tx, mut watch_rx) = mpsc::unbounded_channel();
     let (portal_tx, mut portal_rx) = mpsc::unbounded_channel::<Vec<PathBuf>>();
+    let (config_tx, mut config_rx) = mpsc::unbounded_channel::<Result<Option<AppConfig>, String>>();
 
     let mut state = AppState::new(opts, watch_tx, ime.is_available());
 
@@ -353,6 +362,7 @@ pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error + Sen
                     &net_cmd_tx,
                     &conn_cfg_tx,
                     &portal_tx,
+                    &config_tx,
                 ).await;
             }
             maybe_ime = ime_rx.recv() => {
@@ -369,6 +379,19 @@ pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error + Sen
             Some(picked) = portal_rx.recv() => {
                 if !picked.is_empty() {
                     add_files_to_playlist(&picked, &mut state, &net_cmd_tx, &mpv).await;
+                }
+            }
+            Some(res) = config_rx.recv() => {
+                state.config_dialog_open = false;
+                match res {
+                    Ok(Some(new_cfg)) => {
+                        apply_live_config(new_cfg, &mut state, &mpv, &net_cmd_tx, &conn_cfg_tx).await;
+                    }
+                    Ok(None) => {}
+                    Err(msg) => {
+                        warn!(error = %msg, "config panel failed");
+                        let _ = mpv.send_toast(&msg).await;
+                    }
                 }
             }
             _ = ui_ticker.tick() => {
@@ -727,6 +750,7 @@ async fn load_playlist_index(idx: usize, state: &mut AppState, mpv: &MpvIpc) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_mpv_event(
     event: MpvEvent,
     state: &mut AppState,
@@ -735,6 +759,7 @@ async fn handle_mpv_event(
     net_tx: &mpsc::UnboundedSender<NetCommand>,
     conn_cfg_tx: &tokio::sync::watch::Sender<ConnectConfig>,
     portal_tx: &mpsc::UnboundedSender<Vec<PathBuf>>,
+    config_tx: &mpsc::UnboundedSender<Result<Option<AppConfig>, String>>,
 ) {
     match event {
         MpvEvent::UserPauseChanged(paused) => {
@@ -854,7 +879,18 @@ async fn handle_mpv_event(
             }
         }
         MpvEvent::UiRequest { cmd, args } => {
-            handle_ui_command(&cmd, &args, state, mpv, ime, net_tx, conn_cfg_tx, portal_tx).await;
+            handle_ui_command(
+                &cmd,
+                &args,
+                state,
+                mpv,
+                ime,
+                net_tx,
+                conn_cfg_tx,
+                portal_tx,
+                config_tx,
+            )
+            .await;
         }
         MpvEvent::Disconnected => {}
     }
@@ -870,6 +906,7 @@ async fn handle_ui_command(
     net_tx: &mpsc::UnboundedSender<NetCommand>,
     conn_cfg_tx: &tokio::sync::watch::Sender<ConnectConfig>,
     portal_tx: &mpsc::UnboundedSender<Vec<PathBuf>>,
+    config_tx: &mpsc::UnboundedSender<Result<Option<AppConfig>, String>>,
 ) {
     match cmd {
         "ui_ready" => {
@@ -1010,6 +1047,26 @@ async fn handle_ui_command(
                 }
             });
         }
+        "open_config" => {
+            if state.config_dialog_open {
+                let _ = mpv.send_toast("Settings panel is already open").await;
+                return;
+            }
+            state.config_dialog_open = true;
+            let _ = mpv.send_toast("Opening settings...").await;
+            let tx = config_tx.clone();
+            let cfg_path = state.opts.config_path.clone();
+            let cfg = state.opts.config.clone();
+            tokio::spawn(async move {
+                let outcome = match run_config_dialog(&cfg_path, &cfg).await {
+                    Ok(Some(ConfigPanelResponse::Save { config })) => Ok(Some(config)),
+                    Ok(Some(ConfigPanelResponse::Cancel)) => Ok(None),
+                    Ok(None) => Err("syncplay-config binary not found".to_string()),
+                    Err(err) => Err(err.to_string()),
+                };
+                let _ = tx.send(outcome);
+            });
+        }
         "playlist_select" => {
             if let Some(idx) = args.get("index").and_then(Value::as_u64) {
                 let idx = idx as usize;
@@ -1145,6 +1202,96 @@ async fn add_files_to_playlist(
         .send_toast(&format!("Added {added_count} file(s) to playlist"))
         .await;
     state.ui_dirty = true;
+}
+
+async fn apply_live_config(
+    new_cfg: AppConfig,
+    state: &mut AppState,
+    mpv: &MpvIpc,
+    net_tx: &mpsc::UnboundedSender<NetCommand>,
+    conn_cfg_tx: &tokio::sync::watch::Sender<ConnectConfig>,
+) {
+    if let Err(err) = new_cfg.save(&state.opts.config_path) {
+        warn!(error = %err, "failed to save updated configuration");
+        let _ = mpv
+            .send_toast(&format!("Failed to save config: {err}"))
+            .await;
+    }
+
+    if new_cfg.default.media_dirs != state.opts.config.default.media_dirs
+        || new_cfg.default.trusted_domains != state.opts.config.default.trusted_domains
+    {
+        state.media_index.update_media_dirs(
+            new_cfg.expanded_media_dirs(),
+            new_cfg.default.trusted_domains.clone(),
+        );
+    }
+
+    state.sync.config = new_cfg.sync.clone();
+
+    if new_cfg.default.filename_privacy != state.filename_privacy
+        || new_cfg.default.filesize_privacy != state.filesize_privacy
+    {
+        state.filename_privacy = new_cfg.default.filename_privacy;
+        state.filesize_privacy = new_cfg.default.filesize_privacy;
+        let pb = mpv.snapshot();
+        if let Some(local) = local_media_from_playback(&pb) {
+            let info = encode_file_info(&local, state.filename_privacy, state.filesize_privacy);
+            let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
+                file: Some(info),
+                ..Default::default()
+            })));
+        }
+    }
+
+    let target_profile_name = if new_cfg.profiles.contains_key(&state.opts.profile_name) {
+        state.opts.profile_name.clone()
+    } else {
+        new_cfg.default.profile.clone()
+    };
+    if let Ok((resolved_name, resolved_profile)) =
+        new_cfg.active_profile(Some(&target_profile_name))
+    {
+        let prev_profile_room = state
+            .opts
+            .config
+            .profiles
+            .get(&state.opts.profile_name)
+            .map(|p| p.room.as_str());
+        let profile_room_changed = prev_profile_room != Some(resolved_profile.room.as_str());
+        let conn_changed = resolved_name != state.opts.profile_name
+            || resolved_profile.host != state.opts.host
+            || resolved_profile.port != state.opts.port
+            || resolved_profile.username != state.opts.username
+            || resolved_profile.server_password != state.opts.server_password
+            || profile_room_changed
+            || new_cfg.default.require_tls != state.opts.require_tls;
+
+        if conn_changed {
+            let next_room = if profile_room_changed || resolved_name != state.opts.profile_name {
+                resolved_profile.room
+            } else {
+                state.room.room_name.clone()
+            };
+            state.opts.profile_name = resolved_name;
+            state.opts.host = resolved_profile.host;
+            state.opts.port = resolved_profile.port;
+            state.opts.username = resolved_profile.username;
+            state.opts.server_password = resolved_profile.server_password;
+            state.opts.require_tls = new_cfg.default.require_tls;
+            state.room = RoomState::new(state.opts.username.clone(), next_room, false);
+            state.connected = false;
+            state.reconnecting = true;
+            let _ = conn_cfg_tx.send(state.connect_config());
+            let _ = net_tx.send(NetCommand::Reconnect);
+        }
+    }
+
+    state.opts.config = new_cfg;
+    state.config_revision += 1;
+    state.ui_dirty = true;
+    state.push_notice("Configuration updated");
+    let _ = mpv.send_toast("Configuration saved").await;
 }
 
 fn send_chat_message(text: &str, state: &mut AppState, net_tx: &mpsc::UnboundedSender<NetCommand>) {

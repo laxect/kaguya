@@ -216,13 +216,17 @@ fn main() {
         root.append(&error_label);
 
         let button_row = GtkBox::new(Orientation::Horizontal, 8);
-        button_row.set_halign(Align::End);
         button_row.set_margin_top(4);
 
+        let settings_btn = Button::with_label("Settings...");
+        let spacer = GtkBox::new(Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
         let cancel_btn = Button::with_label("Cancel");
         let connect_btn = Button::with_label("Connect & Run mpv");
         connect_btn.add_css_class("suggested-action");
 
+        button_row.append(&settings_btn);
+        button_row.append(&spacer);
         button_row.append(&cancel_btn);
         button_row.append(&connect_btn);
         root.append(&button_row);
@@ -397,6 +401,15 @@ fn main() {
             let submit = Rc::clone(&try_submit);
             password_entry.connect_activate(move |_| submit());
         }
+
+        settings_btn.connect_clicked({
+            let window = window.clone();
+            let emitted = Rc::clone(&emitted_for_activate);
+            move |_| {
+                emit_once(&emitted, &LauncherResponse::OpenSettings);
+                window.close();
+            }
+        });
 
         cancel_btn.connect_clicked({
             let window = window.clone();

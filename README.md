@@ -9,7 +9,8 @@ To work around `mpv`'s lack of Wayland IME (`zwp_text_input_v3`) support for Jap
 ## Features
 
 - **Zero separate control window during playback**: Room/user status pill, danmaku chat, system notices, shared playlist, and command palette render directly on `mpv`'s GPU OSD.
-- **Syncplay-style startup launcher (`syncplay-launcher`)**: GTK4 dialog to pick saved profiles or public `syncplay.pl` presets, set server/room/username/password, toggle TLS, and persist `~/.config/syncplay-mpv/config.toml`.
+- **Syncplay-style startup launcher (`syncplay-launcher`)**: GTK4 dialog to pick saved profiles or public `syncplay.pl` presets, set server/room/username/password, toggle TLS, open the settings panel, and persist `~/.config/syncplay-mpv/config.toml`.
+- **Live GTK4 Settings Panel (`syncplay-config`)**: Multi-tab configuration editor (General, UI & Danmaku, Sync, Media & Domains, Profiles) accessible from `mpv` (`Alt+,` or `Alt+m`), the startup launcher (`Settings...`), CLI (`--settings`), or desktop menu, with live hot-reloading and `config.toml` persistence.
 - **Danmaku (弾幕) scrolling chat**: 60 FPS GPU ASS scrolling chat across upper/mid-screen lanes (keeping bottom subtitles clear) with UTF-8/CJK width estimation, lane collision avoidance, deterministic sender colors, and a live toggle.
 - **Native `uosc` integration (5.x)**: Automatically detects `uosc` (`uosc-version` or `input-bindings`), adapts overlay margins to `user-data/osc/margins`, and upgrades the Command Palette (`Alt+m`) and Shared Playlist (`Alt+p`) to searchable `uosc` menus with Material icons, nested submenus, live `update-menu` syncing, and row actions—while keeping full `mp.input` + ASS drawer fallback when `uosc` is absent.
 - **Full Wayland IME support (`syncplay-ime-bar`)**: Warm hidden-until-needed `gtk4-layer-shell` overlay that grabs `KeyboardMode::Exclusive` on `t`, handles Fcitx5/IBus composition, and returns focus to `mpv` immediately on `Enter`/`Esc`.
@@ -94,6 +95,7 @@ flowchart LR
 │   │   └── src/
 │   │       ├── main.rs                  # clap CLI, launcher integration & startup options
 │   │       ├── config.rs                # ~/.config/syncplay-mpv/config.toml parser & serializer
+│   │       ├── config_bridge.rs         # Spawns syncplay-config & hot-reloads updated config
 │   │       ├── launcher_bridge.rs       # Spawns syncplay-launcher & persists selected profile
 │   │       ├── mpv_ipc.rs               # mpv launcher / --ipc-socket attach + EchoGuard IPC client
 │   │       ├── media_index.rs           # Recursive media_dirs indexer (walkdir + notify) & URL allowlist
@@ -105,7 +107,9 @@ flowchart LR
 │           ├── main.rs                  # Warm gtk4-layer-shell IME overlay (syncplay-ime-bar)
 │           ├── protocol.rs              # IME bar stdin/stdout JSON protocol
 │           ├── launcher.rs              # Syncplay-style startup connect dialog (syncplay-launcher)
-│           └── launcher_protocol.rs     # Launcher stdin/stdout JSON protocol & host:port parser
+│           ├── launcher_protocol.rs     # Launcher stdin/stdout JSON protocol & host:port parser
+│           ├── config_panel.rs          # Tabbed GTK4 settings/config panel (syncplay-config)
+│           └── config_protocol.rs       # Config panel stdin/stdout JSON protocol & validation
 ├── assets/
 │   ├── syncplay-mpv.desktop             # Freedesktop application entry & MIME associations
 │   └── syncplay-mpv.svg                 # Scalable application icon
@@ -135,6 +139,7 @@ You can remap any binding in `~/.config/mpv/input.conf` using the **Binding Name
 | `Alt+p` | `syncplay-toggle-playlist` | Toggle Shared Playlist | Opens `uosc`'s searchable `syncplay-playlist` menu when `uosc` is available, or toggles the built-in ASS Shared Playlist Drawer otherwise. |
 | `Alt+a` | `syncplay-add-files` | Add Files to Playlist | Opens the native `xdg-desktop-portal` multi-file picker (`ashpd`) to queue local files onto the shared playlist (even outside `media_dirs`). |
 | `Alt+m` | `syncplay-menu` | Open Command Palette | Opens `uosc`'s `syncplay-menu` (with icons, hints, and Room Users / Profiles submenus) when `uosc` is available, or `mp.input.select` otherwise. |
+| `Alt+,` | `syncplay-open-config` | Open Settings Panel | Opens the GTK4 `syncplay-config` settings panel and hot-reloads saved changes into the active session. |
 
 ### Shared Playlist Controls (`Alt+p`)
 
@@ -183,6 +188,7 @@ Both the `uosc` menu and `mp.input.select` palette expose:
 - **Add Files to Shared Playlist...** (`Alt+a`)
 - **Reload Media Directories** (rescans `media_dirs`)
 - **Reconnect to Server**
+- **Settings / Config Panel...** (`Alt+,`, opens `syncplay-config` and hot-reloads changes)
 
 ### Wayland IME Chat Bar (`syncplay-ime-bar`)
 
@@ -196,6 +202,7 @@ Both the `uosc` menu and `mp.input.select` palette expose:
 | Key / Control | Action |
 | :--- | :--- |
 | `Enter` (in any field) / **Connect & Run mpv** | Validate address/username/room, optionally save `config.toml`, and launch `mpv` |
+| **Settings...** | Open `syncplay-config`, save `config.toml`, and return to the launcher |
 | `Esc` / **Cancel** / Close Window | Exit cleanly without launching `mpv` |
 
 ---
@@ -237,6 +244,7 @@ nix run . -- --ipc-socket /run/user/1000/mpv.sock
 | `--no-ime-bar` | Disable spawning `syncplay-ime-bar` (always use `mp.input`) |
 | `--ipc-socket <PATH>` | Attach to an existing `mpv` Unix IPC socket instead of spawning `mpv` |
 | `--mpv-arg <ARG>` | Extra argument passed through to spawned `mpv` (repeatable) |
+| `--settings` | Open the GTK4 settings/config panel, save `config.toml`, and exit |
 
 ---
 

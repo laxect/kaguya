@@ -12,6 +12,10 @@ path = "src/main.rs"
 name = "syncplay-launcher"
 path = "src/launcher.rs"
 
+[[bin]]
+name = "syncplay-config"
+path = "src/config_panel.rs"
+
 [dependencies]
 gtk4.workspace = true
 gtk4-layer-shell.workspace = true

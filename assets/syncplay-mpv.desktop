@@ -11,8 +11,12 @@ Terminal=false
 Categories=AudioVideo;Video;Player;Network;
 Keywords=syncplay;mpv;video;sync;watch;party;danmaku;media;
 MimeType=video/mp4;video/x-matroska;video/webm;video/x-msvideo;video/quicktime;video/mpeg;video/ogg;video/mp2t;video/x-flv;video/x-ms-wmv;audio/mpeg;audio/flac;audio/ogg;audio/mp4;audio/x-opus+ogg;audio/x-matroska;audio/wav;application/ogg;
-Actions=DirectConnect;
+Actions=DirectConnect;Settings;
 
 [Desktop Action DirectConnect]
 Name=Connect Directly (Skip Launcher)
 Exec=syncplay-mpv --no-launcher -- %F
+
+[Desktop Action Settings]
+Name=Settings
+Exec=syncplay-mpv --settings

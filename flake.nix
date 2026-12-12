@@ -89,6 +89,7 @@
               --set SYNCPLAY_MPV_LUA "$out/share/syncplay-mpv/syncplay_ui.lua"
               --set SYNCPLAY_IME_BAR "$out/bin/syncplay-ime-bar"
               --set SYNCPLAY_LAUNCHER "$out/bin/syncplay-launcher"
+              --set SYNCPLAY_CONFIG "$out/bin/syncplay-config"
               --suffix PATH : "${pkgs.lib.makeBinPath [ pkgs.mpv ]}"
               --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath [ pkgs.gtk4-layer-shell ]}"
             )

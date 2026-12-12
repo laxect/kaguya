@@ -29,6 +29,7 @@ local app_state = {
     danmaku_font_size = 28,
     danmaku_lanes = 10,
     ime_available = false,
+    config_revision = 0,
     users = {},
     playlist = {},
     playlist_index = nil,
@@ -49,6 +50,7 @@ local mpv_eof = mp.get_property_bool("eof-reached", false)
 local was_video_playing = (not mpv_idle) and (not mpv_paused) and (not mpv_eof)
 local danmaku_enabled = true
 local danmaku_initialized = false
+local last_config_revision = 0
 local chat_pinned = false
 local playlist_open = false
 local playlist_cursor = 1
@@ -820,6 +822,13 @@ local function build_uosc_command_menu()
                 icon = "refresh",
                 value = { op = "reconnect" },
             },
+            {
+                title = "Settings / Config Panel...",
+                icon = "settings",
+                hint = "Alt+,",
+                separator = true,
+                value = { op = "open_config" },
+            },
         },
     }
 end
@@ -966,6 +975,10 @@ local function open_command_palette()
             label = "Reconnect to Server",
             run = function() send_cmd("reconnect") end,
         },
+        {
+            label = "Settings / Config Panel (Alt+,)",
+            run = function() send_cmd("open_config") end,
+        },
     }
 
     local items = {}
@@ -1006,6 +1019,18 @@ mp.register_script_message("state", function(json_str)
             if app_state.danmaku_chat == false then
                 danmaku_enabled = false
             end
+        end
+        local rev = tonumber(app_state.config_revision) or 0
+        if rev > last_config_revision then
+            last_config_revision = rev
+            danmaku_enabled = (app_state.danmaku_chat ~= false)
+            if not danmaku_enabled then
+                active_danmaku = {}
+                lane_tracks = {}
+                render_danmaku()
+            end
+            hud_autohide_enabled = (app_state.autohide_hud_on_play ~= false)
+            hud_manual_pin = false
         end
         ingest_danmaku_from_feed()
         render_all()
@@ -1127,6 +1152,10 @@ mp.register_script_message("uosc-menu-event", function(json_str)
         send_cmd("reload_media_dirs")
     elseif op == "reconnect" then
         send_cmd("reconnect")
+    elseif op == "open_config" then
+        mp.commandv("script-message-to", "uosc", "close-menu", "syncplay-menu")
+        send_cmd("open_config")
+        return
     end
 
     if not event.keep_open and not event.modifiers then
@@ -1245,6 +1274,10 @@ end)
 
 mp.add_key_binding("Alt+m", "syncplay-menu", function()
     open_command_palette()
+end)
+
+mp.add_key_binding("Alt+,", "syncplay-open-config", function()
+    send_cmd("open_config")
 end)
 
 mp.add_periodic_timer(1.0, function()

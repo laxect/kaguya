@@ -559,6 +559,7 @@ async fn headless_mpv_lua_ipc_roundtrip() {
         "danmaku_font_size": 28,
         "danmaku_lanes": 10,
         "ime_available": false,
+        "config_revision": 0,
         "users": [{"username": "alice", "is_ready": false, "controller": false, "file_name": "ep01.mkv", "match_status": "match"}],
         "playlist": [{"name": "ep01.mkv", "available": true}],
         "playlist_index": 0,
@@ -580,72 +581,35 @@ async fn headless_mpv_lua_ipc_roundtrip() {
     .unwrap()
         + "\n";
     w.write_all(announce_uosc.as_bytes()).await.unwrap();
+    w.flush().await.unwrap();
 
-    let uosc_menu_activate = serde_json::to_string(&json!({
-        "command": [
-            "script-message-to",
-            "syncplay_ui",
+    for (target, event_json, expected_cmd) in [
+        (
             "uosc-menu-event",
-            "{\"type\":\"activate\",\"value\":{\"op\":\"toggle_ready\"}}"
-        ]
-    }))
-    .unwrap()
-        + "\n";
-    w.write_all(uosc_menu_activate.as_bytes()).await.unwrap();
-
-    let uosc_playlist_activate = serde_json::to_string(&json!({
-        "command": [
-            "script-message-to",
-            "syncplay_ui",
+            "{\"type\":\"activate\",\"value\":{\"op\":\"toggle_ready\"}}",
+            "toggle_ready",
+        ),
+        (
             "uosc-playlist-event",
-            "{\"type\":\"activate\",\"value\":{\"op\":\"select\",\"index\":0}}"
-        ]
-    }))
-    .unwrap()
-        + "\n";
-    w.write_all(uosc_playlist_activate.as_bytes())
+            "{\"type\":\"activate\",\"value\":{\"op\":\"select\",\"index\":0}}",
+            "playlist_select",
+        ),
+        (
+            "uosc-menu-event",
+            "{\"type\":\"activate\",\"value\":{\"op\":\"open_config\"}}",
+            "open_config",
+        ),
+    ] {
+        send_ipc_json(
+            &mut w,
+            json!({
+                "command": ["script-message-to", "syncplay_ui", target, event_json]
+            }),
+        )
         .await
         .unwrap();
-    w.flush().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(120)).await;
-
-    let mut saw_toggle_ready = false;
-    let mut saw_playlist_select = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline {
-        let Ok(Ok(Some(line))) =
-            tokio::time::timeout(Duration::from_secs(2), lines.next_line()).await
-        else {
-            break;
-        };
-        if let Ok(val) = serde_json::from_str::<Value>(&line) {
-            if val.get("event").and_then(Value::as_str) == Some("property-change")
-                && val.get("name").and_then(Value::as_str) == Some("user-data/syncplay/req")
-            {
-                match val
-                    .get("data")
-                    .and_then(|d| d.get("cmd"))
-                    .and_then(Value::as_str)
-                {
-                    Some("toggle_ready") => saw_toggle_ready = true,
-                    Some("playlist_select") => saw_playlist_select = true,
-                    _ => {}
-                }
-                if saw_toggle_ready && saw_playlist_select {
-                    break;
-                }
-            }
-        }
+        wait_for_ui_req(&mut lines, expected_cmd).await;
     }
-
-    assert!(
-        saw_toggle_ready,
-        "did not observe toggle_ready from uosc-menu-event"
-    );
-    assert!(
-        saw_playlist_select,
-        "did not observe playlist_select from uosc-playlist-event"
-    );
 
     let quit = serde_json::to_string(&json!({ "command": ["quit"] })).unwrap() + "\n";
     let _ = w.write_all(quit.as_bytes()).await;
@@ -661,6 +625,33 @@ async fn send_ipc_json(
     let line = serde_json::to_string(&payload).unwrap() + "\n";
     w.write_all(line.as_bytes()).await?;
     w.flush().await
+}
+
+async fn wait_for_ui_req(
+    lines: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+    expected_cmd: &str,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Ok(Some(line))) =
+            tokio::time::timeout(Duration::from_secs(2), lines.next_line()).await
+        else {
+            break;
+        };
+        if let Ok(val) = serde_json::from_str::<Value>(&line) {
+            if val.get("event").and_then(Value::as_str) == Some("property-change")
+                && val.get("name").and_then(Value::as_str) == Some("user-data/syncplay/req")
+                && val
+                    .get("data")
+                    .and_then(|d| d.get("cmd"))
+                    .and_then(Value::as_str)
+                    == Some(expected_cmd)
+            {
+                return;
+            }
+        }
+    }
+    panic!("did not observe {expected_cmd} on user-data/syncplay/req");
 }
 
 async fn wait_for_hud_visible(
@@ -787,6 +778,7 @@ async fn headless_mpv_hud_autohides_while_playing() {
         "danmaku_font_size": 28,
         "danmaku_lanes": 10,
         "ime_available": false,
+        "config_revision": 0,
         "users": [{"username": "alice", "is_ready": false, "controller": false, "file_name": "ep01.mkv", "match_status": "match"}],
         "playlist": [],
         "playlist_index": null,
@@ -927,6 +919,45 @@ async fn headless_mpv_hud_autohides_while_playing() {
         Some(true),
         "HUD should remain visible when autohide is disabled"
     );
+
+    // 7. Live config update (config_revision: 1, autohide_hud_on_play: true) re-enables autohide.
+    let updated_state_payload = serde_json::to_string(&json!({
+        "connected": true,
+        "reconnecting": false,
+        "tls_active": true,
+        "room": "anime-night",
+        "is_controlled_room": false,
+        "is_operator": false,
+        "username": "alice",
+        "profile": "public",
+        "privacy_mode": "SendRaw",
+        "is_ready": false,
+        "slowdown_active": false,
+        "show_hud_on_start": true,
+        "autohide_hud_on_play": true,
+        "chat_fade_seconds": 10,
+        "chat_max_visible": 8,
+        "use_ime_bar_for_chat": false,
+        "danmaku_chat": true,
+        "danmaku_duration_secs": 8.0,
+        "danmaku_font_size": 28,
+        "danmaku_lanes": 10,
+        "ime_available": false,
+        "config_revision": 1,
+        "users": [{"username": "alice", "is_ready": false, "controller": false, "file_name": "ep01.mkv", "match_status": "match"}],
+        "playlist": [],
+        "playlist_index": null,
+        "feed": [],
+        "profiles": ["public"]
+    }))
+    .unwrap();
+    send_ipc_json(
+        &mut w,
+        json!({ "command": ["script-message-to", "syncplay_ui", "state", updated_state_payload] }),
+    )
+    .await
+    .unwrap();
+    wait_for_hud_visible(&mut lines, false, "after live config reload").await;
 
     let _ = send_ipc_json(&mut w, json!({ "command": ["quit"] })).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
