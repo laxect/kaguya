@@ -558,6 +558,8 @@ async fn headless_mpv_lua_ipc_roundtrip() {
         "danmaku_duration_secs": 8.0,
         "danmaku_font_size": 28,
         "danmaku_lanes": 10,
+        "chat_shortcut": "Super+c",
+        "chat_shortcut_mpv": "Meta+c",
         "ime_available": false,
         "config_revision": 0,
         "ready_countdown_secs": null,
@@ -611,6 +613,88 @@ async fn headless_mpv_lua_ipc_roundtrip() {
         .unwrap();
         wait_for_ui_req(&mut lines, expected_cmd).await;
     }
+
+    // Dynamically update chat_shortcut_mpv and verify mpv rebinds syncplay-chat-global.
+    let updated_state_payload = serde_json::to_string(&json!({
+        "connected": true,
+        "reconnecting": false,
+        "tls_active": true,
+        "room": "anime-night",
+        "is_controlled_room": false,
+        "is_operator": false,
+        "username": "alice",
+        "profile": "public",
+        "privacy_mode": "SendRaw",
+        "is_ready": false,
+        "slowdown_active": false,
+        "show_hud_on_start": true,
+        "autohide_hud_on_play": true,
+        "chat_fade_seconds": 10,
+        "chat_max_visible": 8,
+        "use_ime_bar_for_chat": false,
+        "danmaku_chat": true,
+        "danmaku_duration_secs": 8.0,
+        "danmaku_font_size": 28,
+        "danmaku_lanes": 10,
+        "chat_shortcut": "Ctrl+Alt+t",
+        "chat_shortcut_mpv": "Ctrl+Alt+t",
+        "ime_available": false,
+        "config_revision": 1,
+        "ready_countdown_secs": null,
+        "users": [],
+        "playlist": [],
+        "playlist_index": null,
+        "feed": [],
+        "profiles": ["public"]
+    }))
+    .unwrap();
+    send_ipc_json(
+        &mut w,
+        json!({
+            "command": ["script-message-to", "syncplay_ui", "state", updated_state_payload]
+        }),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    send_ipc_json(
+        &mut w,
+        json!({
+            "command": ["get_property", "input-bindings"],
+            "request_id": 99
+        }),
+    )
+    .await
+    .unwrap();
+
+    let mut found_dynamic_binding = false;
+    let bind_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < bind_deadline {
+        let Ok(Ok(Some(line))) =
+            tokio::time::timeout(Duration::from_secs(2), lines.next_line()).await
+        else {
+            break;
+        };
+        if let Ok(val) = serde_json::from_str::<Value>(&line) {
+            if val.get("request_id").and_then(Value::as_u64) == Some(99) {
+                if let Some(bindings) = val.get("data").and_then(Value::as_array) {
+                    found_dynamic_binding = bindings.iter().any(|b| {
+                        b.get("key")
+                            .and_then(Value::as_str)
+                            .is_some_and(|k| k.eq_ignore_ascii_case("Ctrl+Alt+t"))
+                            && b.get("cmd")
+                                .and_then(Value::as_str)
+                                .is_some_and(|c| c.contains("syncplay-chat-global"))
+                    });
+                }
+                break;
+            }
+        }
+    }
+    assert!(
+        found_dynamic_binding,
+        "expected syncplay-chat-global to be dynamically bound to Ctrl+Alt+t"
+    );
 
     let quit = serde_json::to_string(&json!({ "command": ["quit"] })).unwrap() + "\n";
     let _ = w.write_all(quit.as_bytes()).await;
@@ -778,6 +862,8 @@ async fn headless_mpv_hud_autohides_while_playing() {
         "danmaku_duration_secs": 8.0,
         "danmaku_font_size": 28,
         "danmaku_lanes": 10,
+        "chat_shortcut": "Super+c",
+        "chat_shortcut_mpv": "Meta+c",
         "ime_available": false,
         "config_revision": 0,
         "ready_countdown_secs": 3,
@@ -944,6 +1030,8 @@ async fn headless_mpv_hud_autohides_while_playing() {
         "danmaku_duration_secs": 8.0,
         "danmaku_font_size": 28,
         "danmaku_lanes": 10,
+        "chat_shortcut": "Super+c",
+        "chat_shortcut_mpv": "Meta+c",
         "ime_available": false,
         "config_revision": 1,
         "ready_countdown_secs": null,

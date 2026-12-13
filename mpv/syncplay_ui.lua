@@ -28,6 +28,8 @@ local app_state = {
     danmaku_duration_secs = 8.0,
     danmaku_font_size = 28,
     danmaku_lanes = 10,
+    chat_shortcut = "Super+c",
+    chat_shortcut_mpv = "Meta+c",
     ime_available = false,
     config_revision = 0,
     ready_countdown_secs = nil,
@@ -757,7 +759,9 @@ local function build_uosc_command_menu()
             {
                 title = "Send Chat Message...",
                 icon = "chat",
-                hint = "t / T",
+                hint = (app_state.chat_shortcut and app_state.chat_shortcut ~= "")
+                    and string.format("%s / t / T", app_state.chat_shortcut)
+                    or "t / T",
                 value = { op = "chat" },
             },
             {
@@ -1003,6 +1007,27 @@ local function open_command_palette()
     })
 end
 
+local bound_chat_shortcut_mpv = nil
+
+local function sync_chat_shortcut_binding()
+    local desired = app_state.chat_shortcut_mpv
+    if desired == "" then
+        desired = nil
+    end
+    if desired == bound_chat_shortcut_mpv then
+        return
+    end
+    if bound_chat_shortcut_mpv ~= nil then
+        mp.remove_key_binding("syncplay-chat-global")
+    end
+    bound_chat_shortcut_mpv = desired
+    if desired ~= nil then
+        mp.add_key_binding(desired, "syncplay-chat-global", function()
+            prompt_text("chat", "Chat: ")
+        end)
+    end
+end
+
 mp.register_script_message("state", function(json_str)
     local ok, data = pcall(utils.parse_json, json_str)
     if ok and type(data) == "table" then
@@ -1038,6 +1063,7 @@ mp.register_script_message("state", function(json_str)
             hud_manual_pin = false
         end
         ingest_danmaku_from_feed()
+        sync_chat_shortcut_binding()
         render_all()
         sync_open_uosc_menu()
     end
@@ -1296,4 +1322,5 @@ end)
 
 -- Notify daemon immediately upon script load (especially needed in --ipc-socket attach mode).
 send_cmd("ui_ready", {})
+sync_chat_shortcut_binding()
 render_all()

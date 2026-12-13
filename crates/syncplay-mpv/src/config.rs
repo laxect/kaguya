@@ -75,6 +75,8 @@ pub struct UiSection {
     pub danmaku_font_size: u32,
     #[serde(default = "default_danmaku_lanes")]
     pub danmaku_lanes: usize,
+    #[serde(default = "default_chat_shortcut")]
+    pub chat_shortcut: String,
 }
 
 fn default_true() -> bool {
@@ -93,6 +95,10 @@ fn default_danmaku_lanes() -> usize {
     10
 }
 
+fn default_chat_shortcut() -> String {
+    "Super+c".to_string()
+}
+
 impl Default for UiSection {
     fn default() -> Self {
         Self {
@@ -106,6 +112,144 @@ impl Default for UiSection {
             danmaku_duration_secs: 8.0,
             danmaku_font_size: 28,
             danmaku_lanes: 10,
+            chat_shortcut: default_chat_shortcut(),
+        }
+    }
+}
+
+/// Normalized representation of a user-configured shortcut across config, XDG Portal, and `mpv`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedShortcut {
+    pub canonical: String,
+    pub xdg_trigger: String,
+    pub mpv_binding: String,
+}
+
+impl ParsedShortcut {
+    /// Checks whether an XDG portal `trigger_description` likely refers to this shortcut.
+    pub fn matches_portal_trigger_desc(&self, desc: &str) -> bool {
+        let normalized = desc.trim().replace(", ", "+").replace(',', "+");
+        parse_chat_shortcut(&normalized)
+            .ok()
+            .flatten()
+            .is_some_and(|p| p.canonical == self.canonical)
+    }
+}
+
+/// Parses a human-readable shortcut specification (such as `"Super+c"` or `"Ctrl+Alt+Space"`).
+/// Returns `Ok(None)` when empty (disabled).
+pub fn parse_chat_shortcut(raw: &str) -> Result<Option<ParsedShortcut>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    let parts: Vec<&str> = trimmed.split('+').map(str::trim).collect();
+    if parts.iter().any(|p| p.is_empty()) {
+        return Err(format!("Invalid shortcut `{trimmed}`: empty key segment"));
+    }
+
+    let (mods, key_raw) = parts.split_at(parts.len() - 1);
+    let key_raw = key_raw[0];
+
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut super_mod = false;
+
+    for m in mods {
+        match m.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "alt" => alt = true,
+            "shift" => shift = true,
+            "super" | "meta" | "logo" | "win" | "mod4" => super_mod = true,
+            _ => return Err(format!("Unknown shortcut modifier `{m}` in `{trimmed}`")),
+        }
+    }
+
+    if matches!(
+        key_raw.to_ascii_lowercase().as_str(),
+        "ctrl" | "control" | "alt" | "shift" | "super" | "meta" | "logo" | "win" | "mod4"
+    ) {
+        return Err(format!(
+            "Shortcut `{trimmed}` must end with a non-modifier key"
+        ));
+    }
+
+    let (display_key, xdg_key, mpv_key) = normalize_trigger_key(key_raw)?;
+
+    let mut canonical_parts: Vec<String> = Vec::new();
+    let mut xdg_parts: Vec<String> = Vec::new();
+    let mut mpv_parts: Vec<String> = Vec::new();
+
+    if ctrl {
+        canonical_parts.push("Ctrl".to_string());
+        xdg_parts.push("CTRL".to_string());
+        mpv_parts.push("Ctrl".to_string());
+    }
+    if alt {
+        canonical_parts.push("Alt".to_string());
+        xdg_parts.push("ALT".to_string());
+        mpv_parts.push("Alt".to_string());
+    }
+    if shift {
+        canonical_parts.push("Shift".to_string());
+        xdg_parts.push("SHIFT".to_string());
+        mpv_parts.push("Shift".to_string());
+    }
+    if super_mod {
+        canonical_parts.push("Super".to_string());
+        xdg_parts.push("LOGO".to_string());
+        mpv_parts.push("Meta".to_string());
+    }
+
+    canonical_parts.push(display_key);
+    xdg_parts.push(xdg_key);
+    mpv_parts.push(mpv_key);
+
+    Ok(Some(ParsedShortcut {
+        canonical: canonical_parts.join("+"),
+        xdg_trigger: xdg_parts.join("+"),
+        mpv_binding: mpv_parts.join("+"),
+    }))
+}
+
+fn normalize_trigger_key(raw: &str) -> Result<(String, String, String), String> {
+    if raw.chars().count() == 1 {
+        let ch = raw.chars().next().unwrap();
+        if ch.is_ascii_alphanumeric() {
+            let lower = ch.to_ascii_lowercase().to_string();
+            return Ok((lower.clone(), lower.clone(), lower));
+        }
+    }
+
+    let lower = raw.to_ascii_lowercase();
+    match lower.as_str() {
+        "space" => Ok(("Space".into(), "space".into(), "SPACE".into())),
+        "return" | "enter" => Ok(("Return".into(), "Return".into(), "ENTER".into())),
+        "tab" => Ok(("Tab".into(), "Tab".into(), "TAB".into())),
+        "escape" | "esc" => Ok(("Escape".into(), "Escape".into(), "ESC".into())),
+        "backspace" | "bs" => Ok(("BackSpace".into(), "BackSpace".into(), "BS".into())),
+        "comma" | "," => Ok(("comma".into(), "comma".into(), ",".into())),
+        "period" | "." => Ok(("period".into(), "period".into(), ".".into())),
+        "slash" | "/" => Ok(("slash".into(), "slash".into(), "/".into())),
+        "minus" | "-" => Ok(("minus".into(), "minus".into(), "-".into())),
+        "equal" | "=" => Ok(("equal".into(), "equal".into(), "=".into())),
+        "plus" => Ok(("plus".into(), "plus".into(), "+".into())),
+        _ => {
+            if let Some(rest) = lower.strip_prefix('f') {
+                if let Ok(n) = rest.parse::<u8>() {
+                    if (1..=12).contains(&n) {
+                        let fn_key = format!("F{n}");
+                        return Ok((fn_key.clone(), fn_key.clone(), fn_key));
+                    }
+                }
+            }
+            if !raw.is_empty() && raw.chars().all(|c| c.is_ascii_graphic()) {
+                Ok((raw.to_string(), raw.to_string(), raw.to_string()))
+            } else {
+                Err(format!("Unsupported shortcut trigger key `{raw}`"))
+            }
         }
     }
 }
@@ -265,7 +409,38 @@ mod tests {
         assert!(parsed.default.auto_play_when_all_ready);
         assert_eq!(parsed.default.ready_countdown_secs, 3);
         assert!(parsed.ui.autohide_hud_on_play);
+        assert_eq!(parsed.ui.chat_shortcut, "Super+c");
         assert!((parsed.sync.slowdown_rate - 0.95).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_chat_shortcuts_to_xdg_and_mpv_formats() {
+        let p = parse_chat_shortcut("Super+c").unwrap().unwrap();
+        assert_eq!(p.canonical, "Super+c");
+        assert_eq!(p.xdg_trigger, "LOGO+c");
+        assert_eq!(p.mpv_binding, "Meta+c");
+        assert!(p.matches_portal_trigger_desc("Meta+C"));
+        assert!(p.matches_portal_trigger_desc("SUPER, C"));
+        assert!(p.matches_portal_trigger_desc("LOGO+c"));
+        assert!(!p.matches_portal_trigger_desc("Ctrl+c"));
+
+        let p2 = parse_chat_shortcut("meta+C").unwrap().unwrap();
+        assert_eq!(p2, p);
+
+        let p3 = parse_chat_shortcut("Ctrl+Alt+Space").unwrap().unwrap();
+        assert_eq!(p3.canonical, "Ctrl+Alt+Space");
+        assert_eq!(p3.xdg_trigger, "CTRL+ALT+space");
+        assert_eq!(p3.mpv_binding, "Ctrl+Alt+SPACE");
+
+        let p4 = parse_chat_shortcut("Shift+F2").unwrap().unwrap();
+        assert_eq!(p4.canonical, "Shift+F2");
+        assert_eq!(p4.xdg_trigger, "SHIFT+F2");
+        assert_eq!(p4.mpv_binding, "Shift+F2");
+
+        assert_eq!(parse_chat_shortcut("   ").unwrap(), None);
+        assert!(parse_chat_shortcut("Super+").is_err());
+        assert!(parse_chat_shortcut("Super").is_err());
+        assert!(parse_chat_shortcut("UnknownMod+c").is_err());
     }
 
     #[test]

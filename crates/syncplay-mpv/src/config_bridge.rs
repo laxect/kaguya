@@ -27,7 +27,7 @@ pub struct ConfigPanelRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum ConfigPanelResponse {
-    Save { config: AppConfig },
+    Save { config: Box<AppConfig> },
     Cancel,
 }
 
@@ -123,7 +123,9 @@ mod tests {
             cfg.ui.autohide_hud_on_play
         );
 
-        let resp = ConfigPanelResponse::Save { config: cfg };
+        let resp = ConfigPanelResponse::Save {
+            config: Box::new(cfg),
+        };
         let resp_json = serde_json::to_string(&resp).unwrap();
         let decoded_resp: ConfigPanelResponse = serde_json::from_str(&resp_json).unwrap();
         match decoded_resp {

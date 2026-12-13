@@ -132,6 +132,7 @@ You can remap any binding in `~/.config/mpv/input.conf` using the **Binding Name
 | Key | Binding Name | Action | Behavior & Notes |
 | :--- | :--- | :--- | :--- |
 | `Alt+r` | `syncplay-toggle-ready` | Toggle Ready / Not Ready | Sends `Set.ready` immediately and updates the HUD / `uosc` menu. Files stay paused and Not Ready when added/loaded, and pausing playback resets readiness to Not Ready; once all users in the room are ready (2+ users), playback starts after `ready_countdown_secs` (default 3s). |
+| `Super+c` *(configurable)* | `syncplay-chat-global` | Open Chat Input (Global + mpv) | Registered system-wide via XDG `GlobalShortcuts` (on supporting desktops such as KDE Plasma / Wayland) and inside `mpv` (mapped as `Meta+c`). Configured via `ui.chat_shortcut` in `config.toml` or the Settings panel (`Alt+,`). |
 | `t` | `syncplay-chat-ime` | Open Chat Input (IME) | Opens the warm `syncplay-ime-bar` overlay for full Fcitx5/IBus composition; automatically falls back to `mp.input.get` if unavailable or disabled. |
 | `T` (`Shift+t`) | `syncplay-chat-fast` | Fast Chat Input (Built-in) | Always uses `mpv`'s built-in `mp.input.get` prompt (quick ASCII / paste without leaving `mpv`). |
 | `Alt+s` | `syncplay-cycle-hud` | Cycle Room & Status HUD | Cycles the top-right pill through **Expanded** (room + user list + file match) → **Compact** (header badge only) → **Hidden**. Auto-hides while video is playing; hover the top-right corner or press `Alt+s` to reveal. |
@@ -283,6 +284,7 @@ danmaku_chat = true
 danmaku_duration_secs = 8.0
 danmaku_font_size = 28
 danmaku_lanes = 10
+chat_shortcut = "Super+c"        # global + mpv chat shortcut ("" to disable)
 
 [profiles.public]
 host = "syncplay.pl"

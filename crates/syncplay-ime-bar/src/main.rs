@@ -85,15 +85,21 @@ fn handle_command(cmd: BarCommand) {
                 prompt,
                 initial,
             } => {
+                let keep_existing =
+                    state.window.is_visible() && state.active_mode == mode && initial.is_empty();
                 state.active_mode = mode.clone();
                 state.prompt_label.set_text(&prompt);
                 state.entry.set_visibility(mode != "operator_auth");
-                state.entry.set_text(&initial);
+                if !keep_existing {
+                    state.entry.set_text(&initial);
+                }
                 state.window.set_keyboard_mode(KeyboardMode::Exclusive);
                 state.window.set_visible(true);
                 state.window.present();
                 state.entry.grab_focus();
-                state.entry.set_position(-1);
+                if !keep_existing {
+                    state.entry.set_position(-1);
+                }
             }
             BarCommand::Hide => {
                 hide_window(&mut state);

@@ -231,7 +231,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                             if let Err(err) = updated.save(&cfg_path) {
                                 warn!(error = %err, "failed to save configuration");
                             }
-                            config = updated;
+                            config = *updated;
                             let next = resolve_connection(&config, &cli)?;
                             profile_name = next.profile_name;
                             host = next.host;

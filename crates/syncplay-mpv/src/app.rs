@@ -17,7 +17,7 @@ use syncplay_proto::wire::{
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::config::AppConfig;
+use crate::config::{parse_chat_shortcut, AppConfig};
 use crate::config_bridge::{run_config_dialog, ConfigPanelResponse};
 use crate::ime_bridge::{ImeBridge, ImeEvent};
 use crate::media_index::{MediaIndex, ResolvedMedia};
@@ -94,6 +94,8 @@ struct UiStateSnapshot {
     danmaku_duration_secs: f64,
     danmaku_font_size: u32,
     danmaku_lanes: usize,
+    chat_shortcut: String,
+    chat_shortcut_mpv: String,
     ime_available: bool,
     config_revision: u64,
     ready_countdown_secs: Option<u64>,
@@ -310,6 +312,12 @@ impl AppState {
             })
             .collect();
 
+        let (chat_shortcut, chat_shortcut_mpv) =
+            match parse_chat_shortcut(&self.opts.config.ui.chat_shortcut) {
+                Ok(Some(parsed)) => (parsed.canonical, parsed.mpv_binding),
+                Ok(None) | Err(_) => (String::new(), String::new()),
+            };
+
         let profiles = self.opts.config.profiles.keys().cloned().collect();
 
         let snap = UiStateSnapshot {
@@ -333,6 +341,8 @@ impl AppState {
             danmaku_duration_secs: self.opts.config.ui.danmaku_duration_secs,
             danmaku_font_size: self.opts.config.ui.danmaku_font_size,
             danmaku_lanes: self.opts.config.ui.danmaku_lanes,
+            chat_shortcut,
+            chat_shortcut_mpv,
             ime_available: self.ime_available,
             config_revision: self.config_revision,
             ready_countdown_secs: self.ready_countdown_remaining(),
@@ -387,8 +397,15 @@ pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error + Sen
     let (net_cmd_tx, net_cmd_rx) = mpsc::unbounded_channel::<NetCommand>();
     let (net_in_tx, mut net_in_rx) = mpsc::unbounded_channel::<NetInbound>();
     let (conn_cfg_tx, conn_cfg_rx) = tokio::sync::watch::channel(state.connect_config());
+    let (shortcut_cfg_tx, shortcut_cfg_rx) =
+        tokio::sync::watch::channel(state.opts.config.ui.chat_shortcut.clone());
+    let (global_chat_tx, mut global_chat_rx) = mpsc::unbounded_channel::<()>();
 
     let net_task = tokio::spawn(network_supervisor(conn_cfg_rx, net_cmd_rx, net_in_tx));
+    let shortcut_task = tokio::spawn(portal::global_shortcut_supervisor(
+        shortcut_cfg_rx,
+        global_chat_tx,
+    ));
 
     let mut ui_ticker = tokio::time::interval(UI_PUSH_INTERVAL);
     ui_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -445,7 +462,15 @@ pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error + Sen
                 state.config_dialog_open = false;
                 match res {
                     Ok(Some(new_cfg)) => {
-                        apply_live_config(new_cfg, &mut state, &mpv, &net_cmd_tx, &conn_cfg_tx).await;
+                        apply_live_config(
+                            new_cfg,
+                            &mut state,
+                            &mpv,
+                            &net_cmd_tx,
+                            &conn_cfg_tx,
+                            &shortcut_cfg_tx,
+                        )
+                        .await;
                     }
                     Ok(None) => {}
                     Err(msg) => {
@@ -453,6 +478,9 @@ pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error + Sen
                         let _ = mpv.send_toast(&msg).await;
                     }
                 }
+            }
+            Some(()) = global_chat_rx.recv() => {
+                open_chat_prompt(&mut state, &mpv, &mut ime).await;
             }
             _ = ui_ticker.tick() => {
                 tick_ready_countdown(&mut state, &mpv, &net_cmd_tx).await;
@@ -467,6 +495,7 @@ pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error + Sen
     }
 
     net_task.abort();
+    shortcut_task.abort();
     ime.shutdown().await;
     if !mpv_disconnected {
         mpv.shutdown().await;
@@ -1250,7 +1279,7 @@ async fn handle_ui_command(
             let cfg = state.opts.config.clone();
             tokio::spawn(async move {
                 let outcome = match run_config_dialog(&cfg_path, &cfg).await {
-                    Ok(Some(ConfigPanelResponse::Save { config })) => Ok(Some(config)),
+                    Ok(Some(ConfigPanelResponse::Save { config })) => Ok(Some(*config)),
                     Ok(Some(ConfigPanelResponse::Cancel)) => Ok(None),
                     Ok(None) => Err("syncplay-config binary not found".to_string()),
                     Err(err) => Err(err.to_string()),
@@ -1533,12 +1562,23 @@ async fn add_files_to_playlist(
     state.ui_dirty = true;
 }
 
+async fn open_chat_prompt(state: &mut AppState, mpv: &MpvIpc, ime: &mut ImeBridge) {
+    let prompt = format!("Chat (#{}):", state.room.room_name);
+    if state.opts.config.ui.use_ime_bar_for_chat && ime.show("chat", &prompt, "").await {
+        return;
+    }
+    state.ime_available = ime.is_available();
+    state.ui_dirty = true;
+    let _ = mpv.send_fallback_input("chat", &format!("{prompt} ")).await;
+}
+
 async fn apply_live_config(
     new_cfg: AppConfig,
     state: &mut AppState,
     mpv: &MpvIpc,
     net_tx: &mpsc::UnboundedSender<NetCommand>,
     conn_cfg_tx: &tokio::sync::watch::Sender<ConnectConfig>,
+    shortcut_cfg_tx: &tokio::sync::watch::Sender<String>,
 ) {
     if let Err(err) = new_cfg.save(&state.opts.config_path) {
         warn!(error = %err, "failed to save updated configuration");
@@ -1626,6 +1666,10 @@ async fn apply_live_config(
 
     if !new_cfg.default.auto_play_when_all_ready {
         cancel_ready_countdown(state, mpv, true).await;
+    }
+
+    if new_cfg.ui.chat_shortcut != state.opts.config.ui.chat_shortcut {
+        let _ = shortcut_cfg_tx.send(new_cfg.ui.chat_shortcut.clone());
     }
 
     state.opts.config = new_cfg;

@@ -136,6 +136,65 @@ fn read_textview(tv: &TextView) -> String {
         .to_string()
 }
 
+fn is_bare_modifier_key(key: gdk::Key) -> bool {
+    matches!(
+        key,
+        gdk::Key::Shift_L
+            | gdk::Key::Shift_R
+            | gdk::Key::Control_L
+            | gdk::Key::Control_R
+            | gdk::Key::Alt_L
+            | gdk::Key::Alt_R
+            | gdk::Key::Meta_L
+            | gdk::Key::Meta_R
+            | gdk::Key::Super_L
+            | gdk::Key::Super_R
+            | gdk::Key::Hyper_L
+            | gdk::Key::Hyper_R
+            | gdk::Key::ISO_Level3_Shift
+    )
+}
+
+fn format_gdk_shortcut(mods: gdk::ModifierType, key: gdk::Key) -> Option<String> {
+    let key_part = if let Some(ch) = key.to_unicode().filter(|c| c.is_ascii_alphanumeric()) {
+        ch.to_ascii_lowercase().to_string()
+    } else {
+        match key {
+            gdk::Key::space => "Space".to_string(),
+            gdk::Key::Return | gdk::Key::KP_Enter => "Return".to_string(),
+            gdk::Key::Tab | gdk::Key::ISO_Left_Tab => "Tab".to_string(),
+            gdk::Key::BackSpace => "BackSpace".to_string(),
+            gdk::Key::Escape => "Escape".to_string(),
+            gdk::Key::comma => "comma".to_string(),
+            gdk::Key::period => "period".to_string(),
+            gdk::Key::slash => "slash".to_string(),
+            gdk::Key::minus => "minus".to_string(),
+            gdk::Key::equal => "equal".to_string(),
+            gdk::Key::plus => "plus".to_string(),
+            _ => key
+                .name()
+                .map(|s| s.to_string())
+                .filter(|s| s.chars().all(|c| c.is_ascii_graphic()))?,
+        }
+    };
+
+    let mut parts = Vec::new();
+    if mods.contains(gdk::ModifierType::CONTROL_MASK) {
+        parts.push("Ctrl".to_string());
+    }
+    if mods.contains(gdk::ModifierType::ALT_MASK) {
+        parts.push("Alt".to_string());
+    }
+    if mods.contains(gdk::ModifierType::SHIFT_MASK) {
+        parts.push("Shift".to_string());
+    }
+    if mods.intersects(gdk::ModifierType::SUPER_MASK | gdk::ModifierType::META_MASK) {
+        parts.push("Super".to_string());
+    }
+    parts.push(key_part);
+    Some(parts.join("+"))
+}
+
 fn main() {
     if std::env::args().any(|arg| arg == "--check-protocol") {
         println!("syncplay-config protocol ok");
@@ -269,6 +328,29 @@ fn main() {
         let danmaku_font_spin = make_spin(12.0, 72.0, 1.0, 0, cfg.ui.danmaku_font_size as f64);
         let danmaku_lanes_spin = make_spin(1.0, 30.0, 1.0, 0, cfg.ui.danmaku_lanes as f64);
 
+        let chat_shortcut_entry = Entry::new();
+        chat_shortcut_entry.set_hexpand(true);
+        chat_shortcut_entry.set_text(&cfg.ui.chat_shortcut);
+        chat_shortcut_entry.set_placeholder_text(Some("Super+c (empty to disable)"));
+        let capture_shortcut_btn = Button::with_label("Capture");
+        let capturing_shortcut = Rc::new(Cell::new(false));
+        {
+            let capturing_shortcut = Rc::clone(&capturing_shortcut);
+            let capture_shortcut_btn_inner = capture_shortcut_btn.clone();
+            capture_shortcut_btn.connect_clicked(move |_| {
+                let next = !capturing_shortcut.get();
+                capturing_shortcut.set(next);
+                if next {
+                    capture_shortcut_btn_inner.set_label("Press keys...");
+                } else {
+                    capture_shortcut_btn_inner.set_label("Capture");
+                }
+            });
+        }
+        let shortcut_row = GtkBox::new(Orientation::Horizontal, 6);
+        shortcut_row.append(&chat_shortcut_entry);
+        shortcut_row.append(&capture_shortcut_btn);
+
         let ui_checks = GtkBox::new(Orientation::Vertical, 6);
         ui_checks.append(&show_hud_check);
         ui_checks.append(&autohide_hud_check);
@@ -286,6 +368,8 @@ fn main() {
         ui_grid.attach(&danmaku_font_spin, 1, 4, 1, 1);
         ui_grid.attach(&make_right_label("Danmaku lanes:"), 0, 5, 1, 1);
         ui_grid.attach(&danmaku_lanes_spin, 1, 5, 1, 1);
+        ui_grid.attach(&make_right_label("Global chat shortcut:"), 0, 6, 1, 1);
+        ui_grid.attach(&shortcut_row, 1, 6, 1, 1);
 
         notebook.append_page(&ui_grid, Some(&Label::new(Some("UI & Danmaku"))));
 
@@ -662,6 +746,7 @@ fn main() {
             let danmaku_duration_spin = danmaku_duration_spin.clone();
             let danmaku_font_spin = danmaku_font_spin.clone();
             let danmaku_lanes_spin = danmaku_lanes_spin.clone();
+            let chat_shortcut_entry = chat_shortcut_entry.clone();
             let rewind_spin = rewind_spin.clone();
             let fastforward_spin = fastforward_spin.clone();
             let slowdown_spin = slowdown_spin.clone();
@@ -724,6 +809,7 @@ fn main() {
                         danmaku_duration_secs: danmaku_duration_spin.value(),
                         danmaku_font_size: danmaku_font_spin.value().round() as u32,
                         danmaku_lanes: danmaku_lanes_spin.value().round() as usize,
+                        chat_shortcut: chat_shortcut_entry.text().trim().to_string(),
                     },
                     profiles: profiles_state.borrow().clone(),
                 };
@@ -735,7 +821,12 @@ fn main() {
                 }
 
                 error_label.set_visible(false);
-                emit_once(&emitted, &ConfigPanelResponse::Save { config: payload });
+                emit_once(
+                    &emitted,
+                    &ConfigPanelResponse::Save {
+                        config: Box::new(payload),
+                    },
+                );
                 window.close();
             });
         }
@@ -750,10 +841,37 @@ fn main() {
         });
 
         let key_ctrl = EventControllerKey::new();
+        key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
         {
             let window = window.clone();
             let emitted = Rc::clone(&emitted_for_activate);
-            key_ctrl.connect_key_pressed(move |_, key, _, _| {
+            let capturing_shortcut = Rc::clone(&capturing_shortcut);
+            let chat_shortcut_entry = chat_shortcut_entry.clone();
+            let capture_shortcut_btn = capture_shortcut_btn.clone();
+            key_ctrl.connect_key_pressed(move |_, key, _, state| {
+                if capturing_shortcut.get() {
+                    if is_bare_modifier_key(key) {
+                        return glib::Propagation::Stop;
+                    }
+                    let has_mod = state.intersects(
+                        gdk::ModifierType::CONTROL_MASK
+                            | gdk::ModifierType::ALT_MASK
+                            | gdk::ModifierType::SHIFT_MASK
+                            | gdk::ModifierType::SUPER_MASK
+                            | gdk::ModifierType::META_MASK,
+                    );
+                    if key == gdk::Key::Escape && !has_mod {
+                        capturing_shortcut.set(false);
+                        capture_shortcut_btn.set_label("Capture");
+                        return glib::Propagation::Stop;
+                    }
+                    if let Some(formatted) = format_gdk_shortcut(state, key) {
+                        chat_shortcut_entry.set_text(&formatted);
+                    }
+                    capturing_shortcut.set(false);
+                    capture_shortcut_btn.set_label("Capture");
+                    return glib::Propagation::Stop;
+                }
                 if key == gdk::Key::Escape {
                     emit_once(&emitted, &ConfigPanelResponse::Cancel);
                     window.close();

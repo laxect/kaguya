@@ -108,6 +108,12 @@ pub struct ConfigUiSection {
     pub danmaku_duration_secs: f64,
     pub danmaku_font_size: u32,
     pub danmaku_lanes: usize,
+    #[serde(default = "default_chat_shortcut")]
+    pub chat_shortcut: String,
+}
+
+fn default_chat_shortcut() -> String {
+    "Super+c".to_string()
 }
 
 impl Default for ConfigUiSection {
@@ -123,6 +129,7 @@ impl Default for ConfigUiSection {
             danmaku_duration_secs: 8.0,
             danmaku_font_size: 28,
             danmaku_lanes: 10,
+            chat_shortcut: default_chat_shortcut(),
         }
     }
 }
@@ -186,7 +193,7 @@ impl Default for ConfigPanelRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum ConfigPanelResponse {
-    Save { config: ConfigPayload },
+    Save { config: Box<ConfigPayload> },
     Cancel,
 }
 
@@ -265,7 +272,45 @@ pub fn validate_config_payload(cfg: &ConfigPayload) -> Result<(), String> {
     if u.danmaku_lanes < 1 {
         return Err("danmaku_lanes must be at least 1".to_string());
     }
+    validate_chat_shortcut(&u.chat_shortcut)?;
 
+    Ok(())
+}
+
+pub fn validate_chat_shortcut(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let parts: Vec<&str> = trimmed.split('+').map(str::trim).collect();
+    if parts.iter().any(|p| p.is_empty()) {
+        return Err(format!(
+            "Invalid chat_shortcut `{trimmed}`: empty key segment"
+        ));
+    }
+    let (mods, key_raw) = parts.split_at(parts.len() - 1);
+    for m in mods {
+        match m.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" | "alt" | "shift" | "super" | "meta" | "logo" | "win" | "mod4" => {}
+            _ => {
+                return Err(format!(
+                    "Unknown modifier `{m}` in chat_shortcut `{trimmed}`"
+                ));
+            }
+        }
+    }
+    let key = key_raw[0];
+    if matches!(
+        key.to_ascii_lowercase().as_str(),
+        "ctrl" | "control" | "alt" | "shift" | "super" | "meta" | "logo" | "win" | "mod4"
+    ) {
+        return Err(format!(
+            "chat_shortcut `{trimmed}` must end with a non-modifier key"
+        ));
+    }
+    if !key.chars().all(|c| c.is_ascii_graphic()) {
+        return Err(format!("Unsupported trigger key `{key}` in chat_shortcut"));
+    }
     Ok(())
 }
 
@@ -311,7 +356,9 @@ mod tests {
         let decoded_req: ConfigPanelRequest = serde_json::from_str(&encoded_req).unwrap();
         assert_eq!(decoded_req, req);
 
-        let resp = ConfigPanelResponse::Save { config: payload };
+        let resp = ConfigPanelResponse::Save {
+            config: Box::new(payload),
+        };
         let encoded_resp = serde_json::to_string(&resp).unwrap();
         let decoded_resp: ConfigPanelResponse = serde_json::from_str(&encoded_resp).unwrap();
         assert_eq!(decoded_resp, resp);
@@ -343,8 +390,20 @@ mod tests {
         bad_rate.sync.slowdown_rate = 1.2;
         assert!(validate_config_payload(&bad_rate).is_err());
 
-        let mut bad_ui = valid;
+        let mut bad_ui = valid.clone();
         bad_ui.ui.danmaku_font_size = 8;
         assert!(validate_config_payload(&bad_ui).is_err());
+
+        let mut ok_shortcut = valid.clone();
+        ok_shortcut.ui.chat_shortcut = "Ctrl+Alt+Space".to_string();
+        assert!(validate_config_payload(&ok_shortcut).is_ok());
+
+        let mut empty_shortcut = valid.clone();
+        empty_shortcut.ui.chat_shortcut = "".to_string();
+        assert!(validate_config_payload(&empty_shortcut).is_ok());
+
+        let mut bad_shortcut = valid;
+        bad_shortcut.ui.chat_shortcut = "Super+".to_string();
+        assert!(validate_config_payload(&bad_shortcut).is_err());
     }
 }
