@@ -281,6 +281,33 @@ local function estimate_text_width(str, font_size)
 end
 
 local danmaku_timer
+local saved_sync
+
+-- Request a presentation on each vsync without blending adjacent video frames.
+local function start_danmaku_sync()
+    if saved_sync or mp.get_property_bool("interpolation") then return end
+    local sync = mp.get_property("video-sync")
+    if not sync then return end
+    saved_sync = { mode = sync, scaler = mp.get_property("tscale") }
+    if sync == "audio" then
+        mp.set_property("video-sync", "display-vdrop")
+    end
+    mp.set_property("tscale", "nearest")
+    mp.set_property_bool("interpolation", true)
+end
+
+local function stop_danmaku()
+    danmaku_timer:stop()
+    if not saved_sync then return end
+    mp.set_property_bool("interpolation", false)
+    if saved_sync.scaler and mp.get_property("tscale") == "nearest" then
+        mp.set_property("tscale", saved_sync.scaler)
+    end
+    if saved_sync.mode == "audio" and mp.get_property("video-sync") == "display-vdrop" then
+        mp.set_property("video-sync", "audio")
+    end
+    saved_sync = nil
+end
 
 local function render_danmaku()
     if not danmaku_enabled or #active_danmaku == 0 then
@@ -288,9 +315,7 @@ local function render_danmaku()
             danmaku_overlay.data = ""
             danmaku_overlay:update()
         end
-        if danmaku_timer then
-            danmaku_timer:stop()
-        end
+        stop_danmaku()
         return
     end
 
@@ -321,9 +346,7 @@ local function render_danmaku()
     if #kept == 0 then
         danmaku_overlay.data = ""
         danmaku_overlay:update()
-        if danmaku_timer then
-            danmaku_timer:stop()
-        end
+        stop_danmaku()
         return
     end
 
@@ -387,6 +410,7 @@ local function spawn_danmaku(sender, text)
     }
     lane_tracks[lane] = bullet
     table.insert(active_danmaku, bullet)
+    start_danmaku_sync()
     danmaku_timer:resume()
     render_danmaku()
 end
