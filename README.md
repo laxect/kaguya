@@ -214,16 +214,16 @@ Installing the Nix package places `share/applications/syncplay-mpv.desktop` and 
 
 ```bash
 # Launch with the startup server selector dialog
-nix run .
+nix run .#syncplay-mpv
 
 # Open with a video queued on the shared playlist
-nix run . -- /path/to/episode01.mkv
+nix run .#syncplay-mpv -- /path/to/episode01.mkv
 
 # Skip the startup launcher and connect directly
-nix run . -- --no-launcher --host syncplay.pl --port 8999 --room anime-night --username alice episode01.mkv
+nix run .#syncplay-mpv -- --no-launcher --host syncplay.pl --port 8999 --room anime-night --username alice episode01.mkv
 
 # Attach to an already-running mpv IPC socket
-nix run . -- --ipc-socket /run/user/1000/mpv.sock
+nix run .#syncplay-mpv -- --ipc-socket /run/user/1000/mpv.sock
 ```
 
 ### CLI Flags
@@ -310,5 +310,5 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 
 # Build the wrapped Nix package
-nix build .
+nix build .#syncplay-mpv
 ```
