@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
+use syncplay_proto::privacy::{is_http_url, sanitize_media_name};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -25,6 +26,8 @@ pub enum MpvError {
     Json(#[from] serde_json::Error),
 }
 
+const EXPECTED_LOAD_TTL: Duration = Duration::from_secs(30);
+
 /// Snapshot of local playback state tracked from `mpv` IPC events.
 #[derive(Debug, Clone, Default)]
 pub struct LocalPlayback {
@@ -36,6 +39,7 @@ pub struct LocalPlayback {
     pub file_size: u64,
     pub speed: f64,
     pub seeking: bool,
+    pub playlist_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +62,18 @@ pub enum MpvEvent {
     Disconnected,
 }
 
+pub fn media_names_match(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if is_http_url(a) || is_http_url(b) {
+        return false;
+    }
+    let a_clean = sanitize_media_name(a);
+    let b_clean = sanitize_media_name(b);
+    !a_clean.is_empty() && a_clean.eq_ignore_ascii_case(&b_clean)
+}
+
 #[derive(Debug, Default)]
 struct EchoGuard {
     expected_pause: Option<(bool, Instant)>,
@@ -66,6 +82,7 @@ struct EchoGuard {
     expected_seeks: usize,
     pending_user_seek: bool,
     expected_load_path: Option<(String, Instant)>,
+    last_idle_active: Option<bool>,
     last_req_seq: u64,
 }
 
@@ -108,18 +125,35 @@ impl EchoGuard {
         std::mem::replace(&mut self.pending_user_seek, false)
     }
 
-    fn take_expected_load_match(&mut self, path: Option<&str>) -> bool {
-        let Some((expected, until)) = self.expected_load_path.take() else {
+    fn is_loading_media(&mut self, path_or_entry: &str) -> bool {
+        let Some((expected, until)) = &self.expected_load_path else {
             return false;
         };
-        if Instant::now() > until {
+        if Instant::now() > *until {
+            self.expected_load_path = None;
             return false;
         }
-        if let Some(actual) = path {
-            actual == expected || Path::new(actual).file_name() == Path::new(&expected).file_name()
+        media_names_match(expected, path_or_entry)
+    }
+
+    fn take_expected_load_match(&mut self, path: Option<&str>) -> bool {
+        let Some((expected, until)) = self.expected_load_path.as_ref() else {
+            return false;
+        };
+        if Instant::now() > *until {
+            self.expected_load_path = None;
+            return false;
+        }
+        if path.is_some_and(|actual| media_names_match(actual, expected)) {
+            self.expected_load_path = None;
+            true
         } else {
             false
         }
+    }
+
+    fn clear_expected_load(&mut self) {
+        self.expected_load_path = None;
     }
 }
 
@@ -154,15 +188,15 @@ impl MpvIpc {
         cmd.arg(format!("--input-ipc-server={}", socket_path.display()))
             .arg(format!("--script={}", lua_path.to_string_lossy()))
             .arg("--idle=yes")
-            .arg("--keep-open=yes")
+            .arg("--keep-open=always")
             .arg("--force-window=yes")
             .arg("--pause=yes");
 
         for arg in extra_mpv_args {
             cmd.arg(arg);
         }
-        for file in media_args {
-            cmd.arg(file);
+        if let Some(first_file) = media_args.first() {
+            cmd.arg(first_file);
         }
 
         cmd.kill_on_drop(true);
@@ -170,7 +204,14 @@ impl MpvIpc {
 
         let stream = wait_for_socket(&socket_path, Duration::from_secs(5)).await?;
         let has_initial_media = !media_args.is_empty();
-        Self::from_stream(stream, Some(child), Some(socket_path), has_initial_media).await
+        Self::from_stream(
+            stream,
+            Some(child),
+            Some(socket_path),
+            has_initial_media,
+            media_args.first().cloned(),
+        )
+        .await
     }
 
     /// Attaches to an existing `mpv` Unix IPC socket and loads `syncplay_ui.lua`.
@@ -179,7 +220,7 @@ impl MpvIpc {
     ) -> Result<(Self, mpsc::UnboundedReceiver<MpvEvent>), MpvError> {
         let lua_path = resolve_lua_script_path()?;
         let stream = UnixStream::connect(socket_path).await?;
-        let (ipc, rx) = Self::from_stream(stream, None, None, true).await?;
+        let (ipc, rx) = Self::from_stream(stream, None, None, true, None).await?;
         ipc.send_command(json!(["load-script", lua_path.to_string_lossy()]))
             .await?;
         Ok((ipc, rx))
@@ -190,9 +231,14 @@ impl MpvIpc {
         child: Option<Child>,
         owned_socket_path: Option<PathBuf>,
         has_initial_media: bool,
+        initial_load_path: Option<String>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<MpvEvent>), MpvError> {
         let (reader, writer) = stream.into_split();
-        let guard = Arc::new(Mutex::new(EchoGuard::default()));
+        let mut echo_guard = EchoGuard::default();
+        if let Some(path) = initial_load_path {
+            echo_guard.expected_load_path = Some((path, Instant::now() + EXPECTED_LOAD_TTL));
+        }
+        let guard = Arc::new(Mutex::new(echo_guard));
         let playback = Arc::new(Mutex::new(LocalPlayback {
             paused: true,
             speed: 1.0,
@@ -233,6 +279,8 @@ impl MpvIpc {
             (8, "speed"),
             (9, "user-data/syncplay/req"),
             (10, "seeking"),
+            (11, "idle-active"),
+            (12, "playlist"),
         ];
         for (id, prop) in props {
             self.send_command(json!(["observe_property", id, prop]))
@@ -247,6 +295,14 @@ impl MpvIpc {
 
     pub fn is_user_seeking(&self) -> bool {
         self.guard.lock().unwrap().pending_user_seek
+    }
+
+    pub fn is_loading_media(&self, path_or_entry: &str) -> bool {
+        self.guard.lock().unwrap().is_loading_media(path_or_entry)
+    }
+
+    pub fn ipc_socket_path(&self) -> Option<&Path> {
+        self.owned_socket_path.as_deref()
     }
 
     pub async fn set_pause(&self, paused: bool) -> Result<(), MpvError> {
@@ -282,10 +338,8 @@ impl MpvIpc {
         self.set_pause(true).await?;
         {
             let mut g = self.guard.lock().unwrap();
-            g.expected_load_path = Some((
-                path_or_url.to_string(),
-                Instant::now() + Duration::from_secs(5),
-            ));
+            g.expected_load_path =
+                Some((path_or_url.to_string(), Instant::now() + EXPECTED_LOAD_TTL));
             g.pending_user_seek = false;
             g.expected_seeks = 0;
             g.seek_suppress_until = Some(Instant::now() + Duration::from_millis(900));
@@ -389,7 +443,7 @@ fn spawn_reader_task(
                     let expected = guard
                         .lock()
                         .unwrap()
-                        .take_expected_load_match(pb.path.as_deref());
+                        .take_expected_load_match(pb.path.as_deref().or(pb.filename.as_deref()));
                     let is_initial = {
                         let mut seen = initial_load_seen.lock().unwrap();
                         if !*seen {
@@ -406,6 +460,14 @@ fn spawn_reader_task(
                         file_size: pb.file_size,
                         external_drop: !expected && !is_initial,
                     });
+                }
+                "end-file" => {
+                    if matches!(
+                        val.get("reason").and_then(Value::as_str),
+                        Some("error" | "unknown")
+                    ) {
+                        guard.lock().unwrap().clear_expected_load();
+                    }
                 }
                 "shutdown" => {
                     break;
@@ -452,11 +514,20 @@ fn handle_property_change(
             }
         }
         "filename" => {
-            playback.lock().unwrap().filename = data.as_str().map(ToString::to_string);
-            let _ = tx.send(MpvEvent::MetadataUpdated);
+            let name = data.as_str().map(ToString::to_string);
+            let is_present = name.is_some();
+            playback.lock().unwrap().filename = name;
+            if is_present {
+                let _ = tx.send(MpvEvent::MetadataUpdated);
+            }
         }
         "path" => {
-            playback.lock().unwrap().path = data.as_str().map(ToString::to_string);
+            let path = data.as_str().map(ToString::to_string);
+            let is_url = path.as_deref().is_some_and(is_http_url);
+            playback.lock().unwrap().path = path;
+            if is_url {
+                let _ = tx.send(MpvEvent::MetadataUpdated);
+            }
         }
         "file-size" => {
             if let Some(sz) = data.as_u64() {
@@ -483,6 +554,30 @@ fn handle_property_change(
                     let pos = playback.lock().unwrap().position;
                     let _ = tx.send(MpvEvent::UserSeek(pos));
                 }
+            }
+        }
+        "idle-active" => {
+            if let Some(idle) = data.as_bool() {
+                let mut g = guard.lock().unwrap();
+                let prev = g.last_idle_active.replace(idle);
+                if prev == Some(false) && idle {
+                    g.clear_expected_load();
+                }
+            }
+        }
+        "playlist" => {
+            if let Some(arr) = data.as_array() {
+                let paths = arr
+                    .iter()
+                    .filter_map(|item| {
+                        item.get("filename")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                    })
+                    .collect();
+                playback.lock().unwrap().playlist_paths = paths;
+            } else if data.is_null() {
+                playback.lock().unwrap().playlist_paths.clear();
             }
         }
         "user-data/syncplay/req" => {
@@ -659,5 +754,107 @@ mod tests {
         assert_eq!(snap.position, 0.0);
         assert_eq!(snap.duration, 0.0);
         assert_eq!(snap.file_size, 0);
+    }
+
+    #[test]
+    fn echo_guard_tracks_in_flight_load_and_preserves_on_mismatch() {
+        let mut g = EchoGuard {
+            expected_load_path: Some((
+                "/anime/Series/ep02.mkv".to_string(),
+                Instant::now() + Duration::from_secs(5),
+            )),
+            ..Default::default()
+        };
+
+        assert!(g.is_loading_media("/anime/Series/ep02.mkv"));
+        assert!(g.is_loading_media("ep02.mkv"));
+        assert!(g.is_loading_media("EP02.MKV"));
+        assert!(!g.is_loading_media("ep01.mkv"));
+        assert!(!g.is_loading_media("https://example.com/ep02.mkv"));
+
+        // Mismatched file-loaded must NOT clear the in-flight expected_load_path.
+        assert!(!g.take_expected_load_match(Some("/anime/Series/ep01.mkv")));
+        assert!(g.is_loading_media("ep02.mkv"));
+
+        // Matching file-loaded (including case-insensitive local basename) consumes expected_load_path.
+        assert!(g.take_expected_load_match(Some("/anime/Series/EP02.MKV")));
+        assert!(!g.is_loading_media("ep02.mkv"));
+
+        // URL matching is exact and distinguishes different URLs or basename-only strings.
+        g.expected_load_path = Some((
+            "https://example.com/watch?v=123".to_string(),
+            Instant::now() + Duration::from_secs(5),
+        ));
+        assert!(g.is_loading_media("https://example.com/watch?v=123"));
+        assert!(!g.is_loading_media("https://example.com/watch?v=456"));
+        assert!(!g.is_loading_media("watch?v=123"));
+        assert!(g.take_expected_load_match(Some("https://example.com/watch?v=123")));
+        assert!(!g.is_loading_media("https://example.com/watch?v=123"));
+
+        // clear_expected_load resets any active load expectation.
+        g.expected_load_path = Some((
+            "ep03.mkv".to_string(),
+            Instant::now() + Duration::from_secs(5),
+        ));
+        g.clear_expected_load();
+        assert!(!g.is_loading_media("ep03.mkv"));
+    }
+
+    #[test]
+    fn property_changes_handle_idle_active_playlist_and_metadata_events() {
+        let guard = Arc::new(Mutex::new(EchoGuard {
+            expected_load_path: Some((
+                "/anime/ep01.mkv".to_string(),
+                Instant::now() + Duration::from_secs(30),
+            )),
+            ..Default::default()
+        }));
+        let playback = Arc::new(Mutex::new(LocalPlayback::default()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        // Initial idle-active = true snapshot does NOT clear seeded expected_load_path.
+        handle_property_change("idle-active", &json!(true), &guard, &playback, &tx);
+        assert!(guard.lock().unwrap().is_loading_media("ep01.mkv"));
+
+        // Transition false -> true clears expected_load_path.
+        handle_property_change("idle-active", &json!(false), &guard, &playback, &tx);
+        assert!(guard.lock().unwrap().is_loading_media("ep01.mkv"));
+        handle_property_change("idle-active", &json!(true), &guard, &playback, &tx);
+        assert!(!guard.lock().unwrap().is_loading_media("ep01.mkv"));
+
+        // playlist property populates playlist_paths and clears on null.
+        handle_property_change(
+            "playlist",
+            &json!([
+                {"filename": "/anime/ep01.mkv", "current": true},
+                {"filename": "/anime/ep02.mkv"}
+            ]),
+            &guard,
+            &playback,
+            &tx,
+        );
+        assert_eq!(
+            playback.lock().unwrap().playlist_paths,
+            vec!["/anime/ep01.mkv", "/anime/ep02.mkv"]
+        );
+        handle_property_change("playlist", &Value::Null, &guard, &playback, &tx);
+        assert!(playback.lock().unwrap().playlist_paths.is_empty());
+
+        // filename = null clears filename without emitting MetadataUpdated.
+        handle_property_change("filename", &Value::Null, &guard, &playback, &tx);
+        assert!(playback.lock().unwrap().filename.is_none());
+        assert!(rx.try_recv().is_err());
+
+        // HTTP path emits MetadataUpdated, local path does not.
+        handle_property_change("path", &json!("/anime/ep01.mkv"), &guard, &playback, &tx);
+        assert!(rx.try_recv().is_err());
+        handle_property_change(
+            "path",
+            &json!("https://example.com/anime/ep01.mkv"),
+            &guard,
+            &playback,
+            &tx,
+        );
+        assert!(matches!(rx.try_recv(), Ok(MpvEvent::MetadataUpdated)));
     }
 }

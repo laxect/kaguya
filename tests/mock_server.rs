@@ -1271,3 +1271,109 @@ async fn headless_mpv_startup_emits_no_spurious_pause_event() {
     assert!(media_mpv.snapshot().paused);
     media_mpv.shutdown().await;
 }
+
+#[tokio::test]
+async fn headless_mpv_multiple_media_args_loads_only_first_and_keeps_open_at_eof() {
+    let extra_args = vec![
+        "--no-config".to_string(),
+        "--vo=null".to_string(),
+        "--ao=null".to_string(),
+        "--force-window=no".to_string(),
+    ];
+    let first_url = "av://lavfi:color=c=black:s=64x64:d=1".to_string();
+    let second_url = "av://lavfi:color=c=blue:s=64x64:d=5".to_string();
+
+    let (mut mpv, mut rx) =
+        MpvIpc::spawn_and_connect(&[first_url.clone(), second_url.clone()], &extra_args)
+            .await
+            .expect("spawn_and_connect with multiple media args failed");
+
+    assert!(mpv.is_loading_media(&first_url));
+    assert!(!mpv.is_loading_media(&second_url));
+
+    let initial_loaded = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = rx.recv().await {
+            if let MpvEvent::FileLoaded {
+                path,
+                external_drop,
+                ..
+            } = ev
+            {
+                assert!(
+                    !external_drop,
+                    "initial media load must not be marked external_drop"
+                );
+                return path;
+            }
+        }
+        None
+    })
+    .await
+    .unwrap_or(None);
+    assert_eq!(initial_loaded.as_deref(), Some(first_url.as_str()));
+
+    let sock_path = mpv
+        .ipc_socket_path()
+        .expect("expected owned mpv ipc socket");
+    let probe_stream = UnixStream::connect(sock_path).await.unwrap();
+    let (probe_r, mut probe_w) = probe_stream.into_split();
+    let mut probe_lines = BufReader::new(probe_r).lines();
+    send_ipc_json(
+        &mut probe_w,
+        json!({ "command": ["get_property", "playlist-count"], "request_id": 77 }),
+    )
+    .await
+    .unwrap();
+    let mut playlist_count = None;
+    let pl_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < pl_deadline {
+        let Ok(Ok(Some(line))) =
+            tokio::time::timeout(Duration::from_secs(2), probe_lines.next_line()).await
+        else {
+            break;
+        };
+        if let Ok(val) = serde_json::from_str::<Value>(&line) {
+            if val.get("request_id").and_then(Value::as_u64) == Some(77) {
+                playlist_count = val.get("data").and_then(Value::as_u64);
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        playlist_count,
+        Some(1),
+        "mpv must only load media_args[0] into its internal playlist"
+    );
+
+    mpv.set_pause(false).await.unwrap();
+
+    let eof_seen = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                MpvEvent::EofReached => return true,
+                MpvEvent::FileLoaded { path, .. } => {
+                    panic!("unexpected second FileLoaded at EOF: {path:?}");
+                }
+                _ => {}
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        eof_seen,
+        "expected EofReached after first track without auto-advancing to second track"
+    );
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(mpv.snapshot().path.as_deref(), Some(first_url.as_str()));
+    while let Ok(ev) = rx.try_recv() {
+        assert!(
+            !matches!(ev, MpvEvent::FileLoaded { .. }),
+            "must not auto-load second media arg after EOF: {ev:?}"
+        );
+    }
+
+    mpv.shutdown().await;
+}

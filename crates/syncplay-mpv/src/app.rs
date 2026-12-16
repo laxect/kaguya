@@ -1,11 +1,12 @@
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::Value;
 use syncplay_proto::privacy::{
-    encode_file_info, sanitize_media_name, FileMatchStatus, LocalMediaFile, PrivacyMode,
+    encode_file_info, is_http_url, sanitize_media_name, FileMatchStatus, LocalMediaFile,
+    PrivacyMode,
 };
 use syncplay_proto::room::{RoomEvent, RoomState};
 use syncplay_proto::sync_engine::{SyncAction, SyncEngine};
@@ -21,11 +22,12 @@ use crate::config::{parse_chat_shortcut, AppConfig};
 use crate::config_bridge::{run_config_dialog, ConfigPanelResponse};
 use crate::ime_bridge::{ImeBridge, ImeEvent};
 use crate::media_index::{MediaIndex, ResolvedMedia};
-use crate::mpv_ipc::{LocalPlayback, MpvEvent, MpvIpc};
+use crate::mpv_ipc::{media_names_match, LocalPlayback, MpvEvent, MpvIpc};
 use crate::portal;
 
 const MAX_FEED_ENTRIES: usize = 64;
 const UI_PUSH_INTERVAL: Duration = Duration::from_millis(100);
+const PLAYLIST_UPDATE_LOAD_DELAY: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Clone)]
 pub struct RunOptions {
@@ -164,6 +166,7 @@ struct AppState {
     reconnecting: bool,
     ui_dirty: bool,
     last_loaded_playlist_item: Option<String>,
+    pending_playlist_load: Option<Instant>,
     pending_initial_playlist: Vec<String>,
     last_server_playstate: Option<ServerPlaystateSnapshot>,
     ime_available: bool,
@@ -211,6 +214,7 @@ impl AppState {
             reconnecting: false,
             ui_dirty: true,
             last_loaded_playlist_item: None,
+            pending_playlist_load: None,
             pending_initial_playlist: initial_playlist,
             last_server_playstate: None,
             ime_available,
@@ -483,6 +487,7 @@ pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error + Sen
                 open_chat_prompt(&mut state, &mpv, &mut ime).await;
             }
             _ = ui_ticker.tick() => {
+                flush_pending_playlist_load(&mut state, &mpv).await;
                 tick_ready_countdown(&mut state, &mpv, &net_cmd_tx).await;
                 if state.ui_dirty {
                     let pb = mpv.snapshot();
@@ -614,6 +619,7 @@ async fn handle_net_inbound(
             state.reconnecting = false;
             state.last_all_users_ready = false;
             state.last_server_playstate = None;
+            state.pending_playlist_load = None;
             state.sync.reset_on_connect();
             cancel_ready_countdown(state, mpv, false).await;
             state.room.tls_active = tls_active;
@@ -686,6 +692,7 @@ async fn handle_net_inbound(
             state.reconnecting = true;
             state.last_all_users_ready = false;
             state.last_server_playstate = None;
+            state.pending_playlist_load = None;
             cancel_ready_countdown(state, mpv, false).await;
             state.ui_dirty = true;
         }
@@ -715,6 +722,7 @@ async fn handle_net_inbound(
                     state
                         .sync
                         .on_server_state(&pkt, pb.position, pb.paused, unix_now_secs());
+                let has_loaded_media = pb.path.is_some() || pb.filename.is_some();
                 let local_seek_in_progress = mpv.is_user_seeking() && !is_server_forced;
 
                 for action in actions {
@@ -736,7 +744,7 @@ async fn handle_net_inbound(
                             }
                         }
                         SyncAction::HardSeek(pos) => {
-                            if local_seek_in_progress {
+                            if !has_loaded_media || local_seek_in_progress {
                                 continue;
                             }
                             let _ = mpv.seek_absolute(pos).await;
@@ -757,7 +765,7 @@ async fn handle_net_inbound(
                             }
                         }
                         SyncAction::SetSpeed(speed) => {
-                            if local_seek_in_progress {
+                            if !has_loaded_media || local_seek_in_progress {
                                 continue;
                             }
                             let _ = mpv.set_speed(speed).await;
@@ -834,12 +842,19 @@ async fn process_room_event(
             state.ui_dirty = true;
         }
         RoomEvent::PlaylistUpdated { active_index, .. } => {
-            if let Some(idx) = active_index {
-                load_playlist_index(idx, state, mpv).await;
-            }
+            let active_loaded_or_loading = active_index
+                .and_then(|idx| state.room.playlist.get(idx))
+                .is_some_and(|entry| is_track_loaded_or_loading(entry, mpv));
+            schedule_playlist_update_load(
+                state,
+                active_index,
+                active_loaded_or_loading,
+                Instant::now(),
+            );
             state.ui_dirty = true;
         }
         RoomEvent::PlaylistIndexChanged { index } => {
+            state.pending_playlist_load = None;
             load_playlist_index(index, state, mpv).await;
             state.ui_dirty = true;
         }
@@ -855,35 +870,75 @@ async fn process_room_event(
     }
 }
 
+fn is_track_loaded_or_loading(entry: &str, mpv: &MpvIpc) -> bool {
+    let pb = mpv.snapshot();
+    canonical_media_name(pb.path.as_deref(), pb.filename.as_deref())
+        .is_some_and(|cur| media_names_match(&cur, entry))
+        || mpv.is_loading_media(entry)
+}
+
+fn schedule_playlist_update_load(
+    state: &mut AppState,
+    active_index: Option<usize>,
+    active_loaded_or_loading: bool,
+    now: Instant,
+) {
+    if let Some(idx) = active_index {
+        if active_loaded_or_loading {
+            state.last_loaded_playlist_item = state.room.playlist.get(idx).cloned();
+            state.pending_playlist_load = None;
+        } else {
+            state.pending_playlist_load = Some(now + PLAYLIST_UPDATE_LOAD_DELAY);
+        }
+    } else if state.room.playlist.is_empty() {
+        state.pending_playlist_load = None;
+    }
+}
+
+async fn flush_pending_playlist_load(state: &mut AppState, mpv: &MpvIpc) {
+    if state
+        .pending_playlist_load
+        .is_some_and(|deadline| Instant::now() >= deadline)
+    {
+        state.pending_playlist_load = None;
+        if let Some(idx) = state.room.playlist_index {
+            load_playlist_index(idx, state, mpv).await;
+        }
+    }
+}
+
 async fn load_playlist_index(idx: usize, state: &mut AppState, mpv: &MpvIpc) {
+    state.pending_playlist_load = None;
     let Some(entry) = state.room.playlist.get(idx).cloned() else {
         return;
     };
 
-    let pb = mpv.snapshot();
-    if pb
-        .filename
-        .as_deref()
-        .or(pb.path.as_deref())
-        .map(|f| sanitize_media_name(f) == entry)
-        .unwrap_or(false)
-    {
+    if is_track_loaded_or_loading(&entry, mpv) {
         state.last_loaded_playlist_item = Some(entry);
         return;
     }
 
+    let pb = mpv.snapshot();
     let switching_from_loaded = pb.filename.is_some() || pb.path.is_some();
     match state.media_index.resolve_entry(&entry) {
         ResolvedMedia::LocalFile(path) => {
+            let path_str = path.to_string_lossy().to_string();
+            if mpv.is_loading_media(&path_str) {
+                state.last_loaded_playlist_item = Some(entry);
+                return;
+            }
             if switching_from_loaded {
                 state.last_server_playstate = None;
             }
-            let path_str = path.to_string_lossy().to_string();
             state.last_loaded_playlist_item = Some(entry.clone());
             let _ = mpv.load_file(&path_str).await;
             state.push_notice(format!("Loaded playlist track: {entry}"));
         }
         ResolvedMedia::TrustedUrl(url) => {
+            if mpv.is_loading_media(&url) {
+                state.last_loaded_playlist_item = Some(entry);
+                return;
+            }
             if switching_from_loaded {
                 state.last_server_playstate = None;
             }
@@ -955,10 +1010,8 @@ async fn handle_mpv_event(
                 }
             }
 
-            let raw_name = filename
-                .or(path.clone())
-                .map(|s| sanitize_media_name(&s))
-                .unwrap_or_default();
+            let raw_name =
+                canonical_media_name(path.as_deref(), filename.as_deref()).unwrap_or_default();
 
             if !raw_name.is_empty() {
                 cancel_ready_countdown(state, mpv, true).await;
@@ -979,7 +1032,7 @@ async fn handle_mpv_event(
                     let started_new_track = external_drop && !joining_peer_file;
 
                     if started_new_track {
-                        reset_room_for_new_track(state, mpv, net_tx).await;
+                        reset_room_for_new_track(state, mpv, net_tx, true).await;
                     }
 
                     if state.opts.config.default.auto_ready_on_load {
@@ -1003,17 +1056,38 @@ async fn handle_mpv_event(
                         reset_ready_if_manual_mode(state, net_tx);
                     }
 
-                    if started_new_track
-                        && (!state.room.is_controlled_room() || state.room.is_operator)
-                    {
-                        if !state.room.playlist.iter().any(|x| x == &raw_name) {
+                    if started_new_track && can_control_room(state) {
+                        for p in mpv.snapshot().playlist_paths {
+                            if !is_http_url(&p) {
+                                let pb_p = Path::new(&p);
+                                if pb_p.exists() {
+                                    state.media_index.register_explicit_file(pb_p);
+                                }
+                            }
+                            let clean = sanitize_media_name(&p);
+                            if !clean.is_empty()
+                                && !state
+                                    .room
+                                    .playlist
+                                    .iter()
+                                    .any(|x| media_names_match(x, &clean))
+                            {
+                                state.room.playlist.push(clean);
+                            }
+                        }
+                        if !state
+                            .room
+                            .playlist
+                            .iter()
+                            .any(|x| media_names_match(x, &raw_name))
+                        {
                             state.room.playlist.push(raw_name.clone());
                         }
                         let idx = state
                             .room
                             .playlist
                             .iter()
-                            .position(|x| x == &raw_name)
+                            .position(|x| media_names_match(x, &raw_name))
                             .unwrap_or(0);
                         state.room.playlist_index = Some(idx);
                         state.last_loaded_playlist_item = Some(raw_name);
@@ -1062,14 +1136,15 @@ async fn handle_mpv_event(
             if let Some(idx) = state.room.playlist_index {
                 let next_idx = idx + 1;
                 let expected_name = state.room.playlist.get(idx).map(|e| sanitize_media_name(e));
-                let loaded_matches_active =
-                    local_media_from_playback(&mpv.snapshot()).map(|m| m.name) == expected_name;
+                let loaded_matches_active = local_media_from_playback(&mpv.snapshot())
+                    .zip(expected_name)
+                    .is_some_and(|(m, exp)| media_names_match(&m.name, &exp));
                 if state.connected
                     && can_control_room(state)
                     && loaded_matches_active
                     && next_idx < state.room.playlist.len()
                 {
-                    reset_room_for_new_track(state, mpv, net_tx).await;
+                    reset_room_for_new_track(state, mpv, net_tx, false).await;
                     let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
                         playlist_index: Some(PlaylistIndex {
                             user: None,
@@ -1206,6 +1281,7 @@ async fn handle_ui_command(
                         state.last_all_users_ready = false;
                         state.last_server_playstate = None;
                         state.last_loaded_playlist_item = None;
+                        state.pending_playlist_load = None;
                         state.pending_initial_playlist.clear();
                         state.sync.reset_on_connect();
                         cancel_ready_countdown(state, mpv, false).await;
@@ -1309,7 +1385,7 @@ async fn handle_ui_command(
                         return;
                     }
                     if !state.room.any_peer_has_matching_name(&target_entry) {
-                        reset_room_for_new_track(state, mpv, net_tx).await;
+                        reset_room_for_new_track(state, mpv, net_tx, false).await;
                     }
                     let _ = net_tx.send(NetCommand::send(ClientMessage::set(SetPacket {
                         playlist_index: Some(PlaylistIndex {
@@ -1337,12 +1413,16 @@ async fn handle_ui_command(
                     let (new_idx, active_removed) =
                         playlist_index_after_remove(old_idx, idx, updated.len());
                     if active_removed && new_idx.is_some() {
-                        reset_room_for_new_track(state, mpv, net_tx).await;
+                        reset_room_for_new_track(state, mpv, net_tx, false).await;
                     }
                     state.room.playlist = updated.clone();
                     state.room.playlist_index = new_idx;
                     if state.connected {
-                        let index_update = if new_idx != old_idx {
+                        let index_update = if should_emit_playlist_index_on_remove(
+                            old_idx,
+                            new_idx,
+                            active_removed,
+                        ) {
                             new_idx.map(|i| PlaylistIndex {
                                 user: None,
                                 index: Some(i),
@@ -1494,12 +1574,15 @@ async fn add_files_to_playlist(
 
     if current_loaded.is_none() {
         if let Some(active_idx) = state.room.playlist_index {
-            if state.room.playlist.get(active_idx).is_some_and(|entry| {
-                sanitize_media_name(entry) == sanitize_media_name(&added_names[0])
-            }) {
+            if let Some(matched_name) = state
+                .room
+                .playlist
+                .get(active_idx)
+                .and_then(|entry| added_names.iter().find(|n| media_names_match(entry, n)))
+            {
                 load_playlist_index(active_idx, state, mpv).await;
-                state.push_notice(format!("Matched active playlist item: {}", added_names[0]));
-                let _ = mpv.send_toast(&format!("Loaded {}", added_names[0])).await;
+                state.push_notice(format!("Matched active playlist item: {matched_name}"));
+                let _ = mpv.send_toast(&format!("Loaded {matched_name}")).await;
                 state.ui_dirty = true;
                 return;
             }
@@ -1523,7 +1606,7 @@ async fn add_files_to_playlist(
         .first()
         .is_some_and(|n| state.room.any_peer_has_matching_name(n));
     if switching_to_new_track && !joining_peer_file {
-        reset_room_for_new_track(state, mpv, net_tx).await;
+        reset_room_for_new_track(state, mpv, net_tx, false).await;
     }
 
     if let Some(idx) = new_index {
@@ -1656,6 +1739,7 @@ async fn apply_live_config(
             state.last_all_users_ready = false;
             state.last_server_playstate = None;
             state.last_loaded_playlist_item = None;
+            state.pending_playlist_load = None;
             state.pending_initial_playlist.clear();
             state.sync.reset_on_connect();
             cancel_ready_countdown(state, mpv, false).await;
@@ -1714,6 +1798,7 @@ fn switch_room(room: &str, state: &mut AppState, net_tx: &mpsc::UnboundedSender<
     state.room.playlist.clear();
     state.room.playlist_index = None;
     state.last_loaded_playlist_item = None;
+    state.pending_playlist_load = None;
     state.last_server_playstate = None;
     state.sync.reset_on_connect();
     state.push_notice(format!("Switching to room #{room}"));
@@ -1774,13 +1859,18 @@ fn authenticate_operator(
     })));
 }
 
-fn local_media_from_playback(pb: &LocalPlayback) -> Option<LocalMediaFile> {
-    let name = pb
-        .filename
-        .as_deref()
-        .or(pb.path.as_deref())
+fn canonical_media_name(path: Option<&str>, filename: Option<&str>) -> Option<String> {
+    if let Some(p) = path.filter(|p| is_http_url(p)) {
+        return Some(p.to_string());
+    }
+    filename
+        .or(path)
         .map(sanitize_media_name)
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| !s.is_empty())
+}
+
+fn local_media_from_playback(pb: &LocalPlayback) -> Option<LocalMediaFile> {
+    let name = canonical_media_name(pb.path.as_deref(), pb.filename.as_deref())?;
     Some(LocalMediaFile {
         name,
         duration: pb.duration,
@@ -1820,6 +1910,14 @@ fn format_time(secs: f64) -> String {
 
 fn can_control_room(state: &AppState) -> bool {
     !state.room.is_controlled_room() || state.room.is_operator
+}
+
+fn should_emit_playlist_index_on_remove(
+    old_idx: Option<usize>,
+    new_idx: Option<usize>,
+    active_removed: bool,
+) -> bool {
+    new_idx != old_idx || active_removed
 }
 
 fn playlist_index_after_move(current: Option<usize>, from: usize, to: usize) -> Option<usize> {
@@ -1899,6 +1997,7 @@ async fn reset_room_for_new_track(
     state: &mut AppState,
     mpv: &MpvIpc,
     net_tx: &mpsc::UnboundedSender<NetCommand>,
+    seek_local: bool,
 ) {
     state.last_server_playstate = Some(ServerPlaystateSnapshot {
         position: 0.0,
@@ -1906,7 +2005,7 @@ async fn reset_room_for_new_track(
         received_at: Instant::now(),
     });
     let _ = mpv.set_pause(true).await;
-    if mpv.snapshot().position > 0.2 {
+    if seek_local && mpv.snapshot().position > 0.2 {
         let _ = mpv.seek_absolute(0.0).await;
     }
     cancel_ready_countdown(state, mpv, true).await;
@@ -2294,5 +2393,66 @@ mod tests {
 
         state.room.is_operator = true;
         assert!(can_control_room(&state));
+    }
+
+    #[test]
+    fn should_emit_playlist_index_on_remove_handles_active_zero_removal() {
+        // Removing active track at index 0 shifts index 1 -> 0 so old_idx == new_idx == Some(0).
+        assert!(should_emit_playlist_index_on_remove(Some(0), Some(0), true));
+        // Removing non-active track after active index keeps index unchanged and does not emit.
+        assert!(!should_emit_playlist_index_on_remove(
+            Some(0),
+            Some(0),
+            false
+        ));
+        // Removing earlier track shifts active index and emits.
+        assert!(should_emit_playlist_index_on_remove(
+            Some(1),
+            Some(0),
+            false
+        ));
+    }
+
+    #[test]
+    fn schedule_playlist_update_load_defers_and_clears_when_loaded_or_empty() {
+        let (mut state, _watch_rx) = test_app_state();
+        let now = Instant::now();
+        state.room.playlist = vec!["ep01.mkv".to_string(), "ep02.mkv".to_string()];
+
+        // Not yet loaded -> defers load until PLAYLIST_UPDATE_LOAD_DELAY.
+        schedule_playlist_update_load(&mut state, Some(1), false, now);
+        assert_eq!(
+            state.pending_playlist_load,
+            Some(now + PLAYLIST_UPDATE_LOAD_DELAY)
+        );
+
+        // Already loaded or loading -> cancels deferred load and records active item.
+        schedule_playlist_update_load(&mut state, Some(0), true, now);
+        assert!(state.pending_playlist_load.is_none());
+        assert_eq!(state.last_loaded_playlist_item.as_deref(), Some("ep01.mkv"));
+
+        // Empty playlist with None active_index clears any pending load.
+        state.pending_playlist_load = Some(now + PLAYLIST_UPDATE_LOAD_DELAY);
+        state.room.playlist.clear();
+        schedule_playlist_update_load(&mut state, None, false, now);
+        assert!(state.pending_playlist_load.is_none());
+    }
+
+    #[test]
+    fn canonical_media_name_preserves_http_urls_and_sanitizes_local_paths() {
+        assert_eq!(
+            canonical_media_name(Some("https://example.com/anime/ep01.mkv"), Some("ep01.mkv"),)
+                .as_deref(),
+            Some("https://example.com/anime/ep01.mkv")
+        );
+        assert_eq!(
+            canonical_media_name(Some("/dir/ep01.mkv"), Some("ep01.mkv")).as_deref(),
+            Some("ep01.mkv")
+        );
+        assert_eq!(
+            canonical_media_name(Some("/dir/ep02.mkv"), None).as_deref(),
+            Some("ep02.mkv")
+        );
+        assert_eq!(canonical_media_name(None, None), None);
     }
 }
