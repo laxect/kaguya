@@ -1552,6 +1552,13 @@ fn plan_playlist_append(
     (Some(0), true)
 }
 
+fn take_active_file(entry: &str, names: &mut Vec<String>) -> Option<String> {
+    let index = names
+        .iter()
+        .position(|name| media_names_match(entry, name))?;
+    Some(names.remove(index))
+}
+
 async fn add_files_to_playlist(
     paths: &[PathBuf],
     state: &mut AppState,
@@ -1569,7 +1576,6 @@ async fn add_files_to_playlist(
         return;
     }
 
-    let added_count = added_names.len();
     let current_loaded = local_media_from_playback(&mpv.snapshot()).map(|m| m.name);
 
     if current_loaded.is_none() {
@@ -1578,13 +1584,15 @@ async fn add_files_to_playlist(
                 .room
                 .playlist
                 .get(active_idx)
-                .and_then(|entry| added_names.iter().find(|n| media_names_match(entry, n)))
+                .and_then(|entry| take_active_file(entry, &mut added_names))
             {
                 load_playlist_index(active_idx, state, mpv).await;
                 state.push_notice(format!("Matched active playlist item: {matched_name}"));
                 let _ = mpv.send_toast(&format!("Loaded {matched_name}")).await;
                 state.ui_dirty = true;
-                return;
+                if added_names.is_empty() {
+                    return;
+                }
             }
         }
     }
@@ -1596,6 +1604,7 @@ async fn add_files_to_playlist(
         return;
     }
 
+    let added_count = added_names.len();
     let (new_index, switching_to_new_track) = plan_playlist_append(
         &mut state.room.playlist,
         current_loaded.as_deref(),
@@ -2220,6 +2229,23 @@ mod tests {
         // Calling again when already not ready returns false and emits nothing.
         assert!(!set_not_ready(&mut state, &net_tx));
         assert!(net_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn playlist_batch_keeps_files_around_active_match() {
+        let mut playlist = vec!["ep01.mkv".to_string()];
+        let mut names = ["ep02.mkv", "ep01.mkv", "ep03.mkv"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            take_active_file(&playlist[0], &mut names).as_deref(),
+            Some("ep01.mkv")
+        );
+        assert_eq!(
+            plan_playlist_append(&mut playlist, None, &names),
+            (None, false)
+        );
+        assert_eq!(playlist, ["ep01.mkv", "ep02.mkv", "ep03.mkv"]);
     }
 
     #[test]
